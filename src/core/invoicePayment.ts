@@ -1,0 +1,121 @@
+import type { CreditCard, Transaction } from '../types/finance';
+import { addCents, assertIntegerCents } from './currency';
+import {
+  getEffectiveTransactionDate,
+  getYearMonthFromIsoDate,
+} from './financeEngine';
+
+export interface CardLimitSnapshot {
+  cardId: string;
+  creditLimitCents: number;
+  usedLimitCents: number; // soma de TODAS as compras em aberto (fatura atual + parcelas futuras)
+  availableLimitCents: number;
+  usagePercent: number; // 0..100+
+}
+
+/**
+ * Calcula o limite realmente comprometido do cartão (fatura atual + parcelas futuras em aberto)
+ * para nunca iludir o usuário quanto ao limite disponível.
+ */
+export function computeCardLimitSnapshot(
+  card: CreditCard,
+  transactions: readonly Transaction[],
+): CardLimitSnapshot {
+  assertIntegerCents(card.creditLimitCents, 'creditLimitCents');
+
+  let usedLimitCents = 0;
+  for (const tx of transactions) {
+    if (tx.type !== 'card_expense' || tx.cardId !== card.id) continue;
+    if (tx.isPaid) continue;
+    usedLimitCents = addCents(usedLimitCents, tx.amountCents);
+  }
+
+  const availableLimitCents = Math.max(0, card.creditLimitCents - usedLimitCents);
+  const usagePercent =
+    card.creditLimitCents > 0
+      ? Math.round((usedLimitCents * 100) / card.creditLimitCents)
+      : 0;
+
+  return {
+    cardId: card.id,
+    creditLimitCents: card.creditLimitCents,
+    usedLimitCents,
+    availableLimitCents,
+    usagePercent,
+  };
+}
+
+export interface InvoicePaymentPlanInput {
+  card: CreditCard;
+  yearMonth: string; // YYYY-MM
+  accountId: string;
+  paymentDate: string; // YYYY-MM-DD
+  transactions: readonly Transaction[];
+  transferId: string;
+  createdAt?: string;
+}
+
+export interface InvoicePaymentPlan {
+  cardExpenseIdsToMarkPaid: string[];
+  totalPaidCents: number;
+  accountDebitTransfer: Transaction;
+}
+
+/**
+ * Gera o plano atômico de pagamento de fatura:
+ * 1. Lista os IDs das `card_expense` em aberto do cartão no mês para marcar `is_paid = 1`.
+ * 2. Cria uma transação do tipo `transfer` com `amountCents` negativo na conta bancária escolhida.
+ *
+ * Assim o débito sai do saldo real da conta e a fatura zera SEM duplicar despesa nos relatórios.
+ */
+export function buildInvoicePaymentPlan(
+  input: InvoicePaymentPlanInput,
+): InvoicePaymentPlan {
+  const openItems = input.transactions.filter((tx) => {
+    if (tx.type !== 'card_expense') return false;
+    if (tx.cardId !== input.card.id) return false;
+    if (tx.isPaid) return false;
+    return getYearMonthFromIsoDate(getEffectiveTransactionDate(tx)) === input.yearMonth;
+  });
+
+  const totalPaidCents = openItems.reduce(
+    (sum, tx) => addCents(sum, tx.amountCents),
+    0,
+  );
+
+  if (openItems.length === 0 || totalPaidCents <= 0) {
+    throw new Error('Não há valores em aberto nesta fatura para pagamento.');
+  }
+
+  const [year, month] = input.yearMonth.split('-');
+  const monthLabel = `${month}/${year}`;
+
+  const accountDebitTransfer: Transaction = {
+    id: input.transferId,
+    type: 'transfer',
+    amountCents: -totalPaidCents,
+    description: `Pagamento Fatura ${input.card.name} (${monthLabel})`,
+    date: input.paymentDate,
+    dueDate: input.paymentDate,
+    isPaid: true,
+    isFixed: false,
+    isEssential: true,
+    accountId: input.accountId,
+    cardId: input.card.id,
+    categoryId: null,
+    installmentGroupId: null,
+    installmentCurrent: null,
+    installmentTotal: null,
+    importHash: null,
+    externalProvider: null,
+    externalId: null,
+    lastSyncedAt: null,
+    createdAt: input.createdAt ?? new Date().toISOString(),
+  };
+
+  return {
+    cardExpenseIdsToMarkPaid: openItems.map((tx) => tx.id),
+    totalPaidCents,
+    accountDebitTransfer,
+  };
+}

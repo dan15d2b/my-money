@@ -1,0 +1,728 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDownLeft,
+  ArrowRight,
+  ArrowUpRight,
+  Clock,
+  CreditCard as CreditCardIcon,
+  Eye,
+  EyeOff,
+  Landmark,
+  Plus,
+  Receipt,
+  RefreshCw,
+  SlidersHorizontal,
+  Target,
+  Wallet,
+} from 'lucide-react';
+import emptyWalletData from '../../assets/lottie/emptyWallet.json';
+import { CategoryDonutChart } from '../../components/charts/CategoryDonutChart';
+import { RealizedVsProjectedChart } from '../../components/charts/RealizedVsProjectedChart';
+import { LottieBadge } from '../../components/motion/LottieBadge';
+import { StaggerGroup } from '../../components/motion/StaggerGroup';
+import { CountUp } from '../../components/ui/CountUp';
+import { useDatabase } from '../../context/DatabaseContext';
+import { usePrivacy } from '../../context/PrivacyContext';
+import { useTheme, type AccentPreset } from '../../context/ThemeContext';
+import { computeCategoryExpenseBreakdown } from '../../core/autoCategorizer';
+import {
+  addMonthsToYearMonth,
+  computeMonthlyFinanceSummary,
+  formatIsoDate,
+  formatYearMonth,
+} from '../../core/financeEngine';
+import { computeMonthlyInsights } from '../../core/insights';
+import {
+  getSetting,
+  listAccounts,
+  listCategories,
+  listCreditCards,
+  listTransactions,
+  setSetting,
+} from '../../database/repositories';
+import { seedDemoData } from '../../database/seed';
+import type {
+  Account,
+  Category,
+  CreditCard,
+  Transaction,
+} from '../../types/finance';
+import type { TabId } from '../../types/navigation';
+import {
+  DEFAULT_WIDGET_PREFS,
+  DashboardCustomizerModal,
+  type DashboardWidgetPrefs,
+} from './DashboardCustomizerModal';
+import { InsightsCard } from './InsightsCard';
+import { MonthSelector } from './MonthSelector';
+import { PendingAlertCard } from './PendingAlertCard';
+
+interface DashboardTabProps {
+  onNavigate: (tab: TabId) => void;
+  onOpenAccounts: () => void;
+}
+
+const KEY_WIDGET_PREFS = 'dashboard_widgets_v1';
+const KEY_ACCENT_PRESET = 'accent_preset';
+
+const MONTH_FULL_PT = [
+  'Janeiro',
+  'Fevereiro',
+  'Março',
+  'Abril',
+  'Maio',
+  'Junho',
+  'Julho',
+  'Agosto',
+  'Setembro',
+  'Outubro',
+  'Novembro',
+  'Dezembro',
+] as const;
+
+function parseWidgetPrefs(raw: string | null): DashboardWidgetPrefs {
+  if (!raw) return DEFAULT_WIDGET_PREFS;
+  try {
+    const parsed = JSON.parse(raw) as Partial<DashboardWidgetPrefs>;
+    return {
+      showTimeline: parsed.showTimeline ?? DEFAULT_WIDGET_PREFS.showTimeline,
+      showQuickGrid: parsed.showQuickGrid ?? DEFAULT_WIDGET_PREFS.showQuickGrid,
+      showPendingAlert:
+        parsed.showPendingAlert ?? DEFAULT_WIDGET_PREFS.showPendingAlert,
+      showCategoryChart:
+        parsed.showCategoryChart ?? DEFAULT_WIDGET_PREFS.showCategoryChart,
+      showChart: parsed.showChart ?? DEFAULT_WIDGET_PREFS.showChart,
+      showInsights: parsed.showInsights ?? DEFAULT_WIDGET_PREFS.showInsights,
+    };
+  } catch {
+    return DEFAULT_WIDGET_PREFS;
+  }
+}
+
+export function DashboardTab({
+  onNavigate,
+  onOpenAccounts,
+}: DashboardTabProps) {
+  const { db, isReady, revision, notifyDataChanged } = useDatabase();
+  const { isHidden, togglePrivacy } = usePrivacy();
+  const { setAccent } = useTheme();
+
+  const now = useMemo(() => new Date(), []);
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const todayIso = formatIsoDate(currentYear, currentMonth, now.getDate());
+
+  const [selectedYM, setSelectedYM] = useState({
+    year: currentYear,
+    month: currentMonth,
+  });
+
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [cards, setCards] = useState<CreditCard[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+
+  const [widgetPrefs, setWidgetPrefs] =
+    useState<DashboardWidgetPrefs>(DEFAULT_WIDGET_PREFS);
+  const [isCustomizerOpen, setIsCustomizerOpen] = useState(false);
+  const [isSeeding, setIsSeeding] = useState(false);
+
+  useEffect(() => {
+    if (!isReady) return;
+    let cancelled = false;
+
+    Promise.all([
+      listAccounts(db),
+      listCreditCards(db),
+      listCategories(db),
+      listTransactions(db),
+      getSetting(db, KEY_WIDGET_PREFS),
+    ]).then(([accs, crds, cats, txs, rawPrefs]) => {
+      if (cancelled) return;
+      setAccounts(accs);
+      setCards(crds);
+      setCategories(cats);
+      setTransactions(txs);
+      setWidgetPrefs(parseWidgetPrefs(rawPrefs));
+      setHasLoadedOnce(true);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [db, isReady, revision]);
+
+  const yearMonth = formatYearMonth(selectedYM.year, selectedYM.month);
+  const monthFullLabel = `${MONTH_FULL_PT[selectedYM.month - 1] ?? ''} ${selectedYM.year}`;
+  const isCurrentMonth =
+    selectedYM.year === currentYear && selectedYM.month === currentMonth;
+
+  const summary = useMemo(
+    () =>
+      computeMonthlyFinanceSummary({
+        accounts,
+        creditCards: cards,
+        transactions,
+        yearMonth,
+        today: todayIso,
+      }),
+    [accounts, cards, transactions, yearMonth, todayIso],
+  );
+
+  const insights = useMemo(
+    () =>
+      computeMonthlyInsights({
+        summary,
+        transactions,
+        categories,
+        yearMonth,
+      }),
+    [summary, transactions, categories, yearMonth],
+  );
+
+  const categoryBreakdown = useMemo(
+    () =>
+      computeCategoryExpenseBreakdown({
+        categories,
+        transactions,
+        yearMonth,
+      }),
+    [categories, transactions, yearMonth],
+  );
+
+  const handlePrevMonth = () => {
+    setSelectedYM((prev) => addMonthsToYearMonth(prev.year, prev.month, -1));
+  };
+
+  const handleNextMonth = () => {
+    setSelectedYM((prev) => addMonthsToYearMonth(prev.year, prev.month, 1));
+  };
+
+  const handleResetToday = () => {
+    setSelectedYM({ year: currentYear, month: currentMonth });
+  };
+
+  const handleUpdatePrefs = (next: DashboardWidgetPrefs) => {
+    setWidgetPrefs(next);
+    if (isReady) {
+      void setSetting(db, KEY_WIDGET_PREFS, JSON.stringify(next));
+    }
+  };
+
+  const handleSelectAccent = (preset: AccentPreset) => {
+    setAccent(preset);
+    if (isReady) {
+      void setSetting(db, KEY_ACCENT_PRESET, preset);
+    }
+  };
+
+  const handleQuickSeed = async () => {
+    if (!isReady || isSeeding) return;
+    setIsSeeding(true);
+    try {
+      await seedDemoData(db);
+      notifyDataChanged();
+    } finally {
+      setIsSeeding(false);
+    }
+  };
+
+  const hasAnyData = accounts.length > 0 || transactions.length > 0;
+
+  return (
+    <section aria-label="Visão Geral Financeira" className="flex flex-col pb-4">
+      {/* Faixa superior hero (Sicoob Light / Wise Dark) + Card de Saldo sobreposto */}
+      <div
+        className="px-4 pt-1 pb-6"
+        style={{
+          background:
+            'linear-gradient(180deg, var(--color-hero-band) 0%, var(--color-hero-band) 56%, var(--color-bg-app) 56%, var(--color-bg-app) 100%)',
+        }}
+      >
+        {hasLoadedOnce && !hasAnyData ? (
+          <div className="card-surface flex flex-col items-center rounded-[26px] px-5 py-7 text-center">
+            <LottieBadge
+              animationData={emptyWalletData}
+              size={80}
+              loop
+              ariaLabel="Carteira vazia"
+            />
+            <h2 className="mt-3 text-base font-bold text-ink">
+              Comece a acompanhar seu dinheiro
+            </h2>
+            <p className="mt-1.5 max-w-[270px] text-xs leading-relaxed text-muted">
+              Suas 10 categorias padrão já estão prontas. Cadastre sua primeira
+              conta ou lance seu primeiro gasto.
+            </p>
+
+            <div className="mt-5 flex w-full flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={onOpenAccounts}
+                className="flex min-h-12 w-full items-center justify-center gap-2 rounded-full px-4 text-sm font-bold transition-transform active:scale-[0.97]"
+                style={{
+                  backgroundColor: 'var(--color-brand)',
+                  color: 'var(--color-text-on-brand)',
+                }}
+              >
+                <Landmark className="h-4 w-4" aria-hidden="true" />
+                <span>Cadastrar primeira conta</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigate('novo')}
+                className="flex min-h-12 w-full items-center justify-center gap-2 rounded-full px-4 text-sm font-semibold transition-transform active:scale-[0.97]"
+                style={{
+                  backgroundColor: 'var(--color-brand-soft)',
+                  color: 'var(--color-brand)',
+                }}
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                <span>Novo lançamento</span>
+              </button>
+
+              {import.meta.env.DEV && (
+                <button
+                  type="button"
+                  disabled={isSeeding}
+                  onClick={handleQuickSeed}
+                  className="mt-1 flex min-h-10 w-full items-center justify-center gap-1.5 text-xs font-semibold text-muted disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${isSeeding ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>Carregar dados de demonstração (Dev)</span>
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="card-surface rounded-[26px] p-5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-muted">
+                Saldo livre real
+              </span>
+
+              <div className="flex items-center gap-1.5">
+                {summary.totalOverdraftUsedCents > 0 ? (
+                  <button
+                    type="button"
+                    onClick={onOpenAccounts}
+                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold transition-transform active:scale-95"
+                    style={{
+                      backgroundColor: 'var(--color-warning-soft)',
+                      color: 'var(--color-warning)',
+                    }}
+                  >
+                    <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                    <span>Cheque especial</span>
+                  </button>
+                ) : (
+                  <span
+                    className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+                    style={{
+                      backgroundColor: 'var(--color-brand-soft)',
+                      color: 'var(--color-brand)',
+                    }}
+                  >
+                    Livre p/ gastar
+                  </span>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setIsCustomizerOpen(true)}
+                  aria-label="Personalizar tela inicial"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-muted transition-colors active:scale-95"
+                  style={{ backgroundColor: 'var(--color-bg-app)' }}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            {/* Valor principal com olho ao lado (Sicoob + Wise) */}
+            <div className="mt-2 flex items-center gap-2.5">
+              <CountUp
+                cents={summary.realFreeBalanceCents}
+                isBlurred={isHidden}
+                className="display-money text-[32px] font-bold leading-none"
+                style={{
+                  color:
+                    summary.realFreeBalanceCents >= 0
+                      ? 'var(--color-text-primary)'
+                      : 'var(--color-negative)',
+                }}
+              />
+              <button
+                type="button"
+                onClick={togglePrivacy}
+                aria-label={isHidden ? 'Mostrar saldo' : 'Ocultar saldo'}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-muted transition-transform active:scale-90"
+                style={{ backgroundColor: 'var(--color-bg-app)' }}
+              >
+                {isHidden ? (
+                  <EyeOff className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Eye className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+
+            {/* Dois botões pílula principais (Sicoob) */}
+            <div className="mt-4 grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => onNavigate('novo')}
+                className="flex min-h-11 items-center justify-center gap-1.5 rounded-full px-4 text-xs font-bold transition-transform active:scale-[0.97]"
+                style={{
+                  backgroundColor: 'var(--color-brand)',
+                  color: 'var(--color-text-on-brand)',
+                }}
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                <span>Novo gasto</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigate('extrato')}
+                className="flex min-h-11 items-center justify-center gap-1.5 rounded-full px-4 text-xs font-bold transition-transform active:scale-[0.97]"
+                style={{
+                  backgroundColor: 'var(--color-brand-soft)',
+                  color: 'var(--color-brand)',
+                }}
+              >
+                <Receipt className="h-4 w-4" aria-hidden="true" />
+                <span>Ver extrato</span>
+              </button>
+            </div>
+
+            {/* Composição transparente do Saldo Livre Real */}
+            <div
+              className="mt-4 grid grid-cols-3 gap-2 border-t pt-3.5"
+              style={{ borderColor: 'var(--color-border-subtle)' }}
+            >
+              <div>
+                <p className="text-[11px] text-muted">Contas</p>
+                <CountUp
+                  cents={summary.currentBalanceCents}
+                  isBlurred={isHidden}
+                  className="mt-0.5 text-xs font-semibold text-ink"
+                />
+              </div>
+              <div>
+                <p className="text-[11px] text-muted">Fixas pend.</p>
+                <CountUp
+                  cents={-summary.fixedPendingCents}
+                  isBlurred={isHidden}
+                  className="mt-0.5 text-xs font-semibold"
+                  style={{
+                    color:
+                      summary.fixedPendingCents > 0
+                        ? 'var(--color-warning)'
+                        : 'var(--color-text-secondary)',
+                  }}
+                />
+              </div>
+              <div className="text-right">
+                <p className="text-[11px] text-muted">Fatura aberta</p>
+                <CountUp
+                  cents={-summary.currentInvoiceTotalCents}
+                  isBlurred={isHidden}
+                  className="mt-0.5 text-xs font-semibold"
+                  style={{
+                    color:
+                      summary.currentInvoiceTotalCents > 0
+                        ? 'var(--color-projection)'
+                        : 'var(--color-text-secondary)',
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* Linha do Tempo compacta */}
+            {widgetPrefs.showTimeline && (
+              <div
+                className="mt-3.5 flex items-center justify-between gap-1 rounded-2xl px-3.5 py-2.5"
+                style={{ backgroundColor: 'var(--color-bg-app)' }}
+              >
+                <div className="min-w-0">
+                  <p className="text-[10px] font-medium text-muted">Inicial</p>
+                  <CountUp
+                    cents={summary.initialBalanceCents}
+                    isBlurred={isHidden}
+                    className="text-xs font-semibold text-ink"
+                  />
+                </div>
+                <ArrowRight
+                  className="h-3.5 w-3.5 shrink-0 text-muted"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0 text-center">
+                  <p
+                    className="text-[10px] font-semibold"
+                    style={{ color: 'var(--color-brand)' }}
+                  >
+                    Atual
+                  </p>
+                  <CountUp
+                    cents={summary.currentBalanceCents}
+                    isBlurred={isHidden}
+                    className="text-xs font-bold text-ink"
+                  />
+                </div>
+                <ArrowRight
+                  className="h-3.5 w-3.5 shrink-0 text-muted"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0 text-right">
+                  <p className="text-[10px] font-medium text-muted">Previsto</p>
+                  <CountUp
+                    cents={summary.projectedEndOfMonthBalanceCents}
+                    isBlurred={isHidden}
+                    className="text-xs font-semibold"
+                    style={{
+                      color:
+                        summary.projectedEndOfMonthBalanceCents >= 0
+                          ? 'var(--color-text-primary)'
+                          : 'var(--color-negative)',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Corpo principal abaixo do Hero */}
+      <div className="flex flex-col gap-4 px-4">
+        {/* Acesso rápido (estilo Sicoob) */}
+        <div>
+          <h2 className="mb-2.5 text-sm font-bold text-ink">Acesso rápido</h2>
+          <div className="grid grid-cols-4 gap-2.5">
+            {(
+              [
+                {
+                  label: 'Lançar',
+                  Icon: Plus,
+                  onClick: () => onNavigate('novo'),
+                },
+                {
+                  label: 'Contas',
+                  Icon: Landmark,
+                  onClick: onOpenAccounts,
+                },
+                {
+                  label: 'Cartões',
+                  Icon: CreditCardIcon,
+                  onClick: () => onNavigate('cartoes'),
+                },
+                {
+                  label: 'Planejar',
+                  Icon: Target,
+                  onClick: () => onNavigate('planejar'),
+                },
+              ] as const
+            ).map(({ label, Icon, onClick }) => (
+              <button
+                key={label}
+                type="button"
+                onClick={onClick}
+                className="flex flex-col items-center gap-1.5 transition-transform active:scale-95"
+              >
+                <span
+                  className="card-surface flex h-14 w-14 items-center justify-center rounded-2xl text-ink"
+                >
+                  <Icon className="h-5 w-5" strokeWidth={1.9} aria-hidden="true" />
+                </span>
+                <span className="text-[11px] font-medium text-ink">{label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Seletor de Mês em pílulas (Neon) */}
+        <MonthSelector
+          year={selectedYM.year}
+          month={selectedYM.month}
+          isCurrentMonth={isCurrentMonth}
+          onPrevMonth={handlePrevMonth}
+          onNextMonth={handleNextMonth}
+          onResetToToday={handleResetToday}
+        />
+
+        {hasAnyData && (
+          <StaggerGroup
+            triggerKey={`${yearMonth}-${revision}`}
+            className="flex flex-col gap-4"
+          >
+            {/* Resumo do mês (Grid 2x2 limpo estilo Neon) */}
+            {widgetPrefs.showQuickGrid && (
+              <div data-stagger-item className="grid grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('extrato')}
+                  className="card-surface flex min-h-[96px] flex-col justify-between rounded-3xl p-4 text-left transition-transform active:scale-[0.98]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-muted">
+                      Receitas
+                    </span>
+                    <span
+                      className="flex h-8 w-8 items-center justify-center rounded-full"
+                      style={{
+                        backgroundColor: 'var(--color-positive-soft)',
+                        color: 'var(--color-positive)',
+                      }}
+                    >
+                      <ArrowDownLeft className="h-4 w-4" aria-hidden="true" />
+                    </span>
+                  </div>
+                  <CountUp
+                    cents={summary.incomeTotalCents}
+                    isBlurred={isHidden}
+                    className="display-money text-lg font-bold"
+                    style={{ color: 'var(--color-positive)' }}
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onNavigate('extrato')}
+                  className="card-surface flex min-h-[96px] flex-col justify-between rounded-3xl p-4 text-left transition-transform active:scale-[0.98]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-muted">Pagas</span>
+                    <span
+                      className="flex h-8 w-8 items-center justify-center rounded-full"
+                      style={{
+                        backgroundColor: 'var(--color-negative-soft)',
+                        color: 'var(--color-negative)',
+                      }}
+                    >
+                      <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+                    </span>
+                  </div>
+                  <CountUp
+                    cents={summary.expensePaidCents}
+                    isBlurred={isHidden}
+                    className="display-money text-lg font-bold"
+                    style={{ color: 'var(--color-negative)' }}
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onNavigate('extrato')}
+                  className="card-surface flex min-h-[96px] flex-col justify-between rounded-3xl p-4 text-left transition-transform active:scale-[0.98]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-muted">
+                      A pagar
+                    </span>
+                    <span
+                      className="flex h-8 w-8 items-center justify-center rounded-full"
+                      style={{
+                        backgroundColor: 'var(--color-warning-soft)',
+                        color: 'var(--color-warning)',
+                      }}
+                    >
+                      <Clock className="h-4 w-4" aria-hidden="true" />
+                    </span>
+                  </div>
+                  <CountUp
+                    cents={summary.expensePendingCents}
+                    isBlurred={isHidden}
+                    className="display-money text-lg font-bold"
+                    style={{ color: 'var(--color-warning)' }}
+                  />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenAccounts}
+                  className="card-surface flex min-h-[96px] flex-col justify-between rounded-3xl p-4 text-left transition-transform active:scale-[0.98]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-muted">
+                      Saldo atual
+                    </span>
+                    <span
+                      className="flex h-8 w-8 items-center justify-center rounded-full"
+                      style={{
+                        backgroundColor: 'var(--color-brand-soft)',
+                        color: 'var(--color-brand)',
+                      }}
+                    >
+                      <Wallet className="h-4 w-4" aria-hidden="true" />
+                    </span>
+                  </div>
+                  <CountUp
+                    cents={summary.currentBalanceCents}
+                    isBlurred={isHidden}
+                    className="display-money text-lg font-bold text-ink"
+                  />
+                </button>
+              </div>
+            )}
+
+            {/* Alerta de Pendências */}
+            {widgetPrefs.showPendingAlert && (
+              <div data-stagger-item>
+                <PendingAlertCard
+                  overdueCount={summary.overdueCount}
+                  dueTodayCount={summary.dueTodayCount}
+                  onVerify={() => onNavigate('extrato')}
+                />
+              </div>
+            )}
+
+            {/* Gráfico de Rosca: Como estou gastando (estilo Sicoob/referências 5 e 7) */}
+            {widgetPrefs.showCategoryChart && (
+              <div data-stagger-item>
+                <CategoryDonutChart
+                  totalCents={categoryBreakdown.totalCents}
+                  slices={categoryBreakdown.slices}
+                  isHidden={isHidden}
+                  monthLabel={monthFullLabel}
+                />
+              </div>
+            )}
+
+            {/* Gráfico Realizado vs. Previsto */}
+            {widgetPrefs.showChart && (
+              <div data-stagger-item>
+                <RealizedVsProjectedChart
+                  data={summary.dailyProjection}
+                  todayDate={todayIso}
+                  isHidden={isHidden}
+                />
+              </div>
+            )}
+
+            {/* Insights Automáticos */}
+            {widgetPrefs.showInsights && (
+              <div data-stagger-item>
+                <InsightsCard insights={insights} isHidden={isHidden} />
+              </div>
+            )}
+          </StaggerGroup>
+        )}
+      </div>
+
+      <DashboardCustomizerModal
+        isOpen={isCustomizerOpen}
+        onClose={() => setIsCustomizerOpen(false)}
+        prefs={widgetPrefs}
+        onUpdatePrefs={handleUpdatePrefs}
+        onSelectAccent={handleSelectAccent}
+      />
+    </section>
+  );
+}

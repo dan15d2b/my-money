@@ -1,0 +1,589 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Filter, Plus, Search, X } from 'lucide-react';
+import checkCalmData from '../../assets/lottie/checkCalm.json';
+import { LottieBadge } from '../../components/motion/LottieBadge';
+import { useDatabase } from '../../context/DatabaseContext';
+import { usePrivacy } from '../../context/PrivacyContext';
+import { addCents, formatCents } from '../../core/currency';
+import {
+  addMonthsToYearMonth,
+  formatIsoDate,
+  formatYearMonth,
+  getEffectiveTransactionDate,
+  getYearMonthFromIsoDate,
+} from '../../core/financeEngine';
+import {
+  deleteTransaction,
+  listAccounts,
+  listCategories,
+  listCreditCards,
+  listTransactions,
+  setTransactionPaid,
+} from '../../database/repositories';
+import type {
+  Account,
+  Category,
+  CreditCard,
+  Transaction,
+} from '../../types/finance';
+import { MonthSelector } from '../dashboard/MonthSelector';
+import { TransactionRow } from './TransactionRow';
+
+type StatusFilter = 'all' | 'pending' | 'paid';
+type TypeFilter = 'all' | 'income' | 'expense' | 'card_expense';
+
+interface ExtractTabProps {
+  onOpenQuickAdd: () => void;
+}
+
+export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
+  const { db, isReady, revision, notifyDataChanged } = useDatabase();
+  const { isHidden } = usePrivacy();
+
+  const now = useMemo(() => new Date(), []);
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const todayIso = formatIsoDate(currentYear, currentMonth, now.getDate());
+
+  const [selectedYM, setSelectedYM] = useState({
+    year: currentYear,
+    month: currentMonth,
+  });
+
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [cards, setCards] = useState<CreditCard[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
+  const [sourceFilter, setSourceFilter] = useState<string>('all'); // acc:<id> | card:<id>
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
+
+  const [paidToast, setPaidToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isReady) return;
+    let cancelled = false;
+
+    Promise.all([
+      listAccounts(db),
+      listCreditCards(db),
+      listCategories(db),
+      listTransactions(db),
+    ]).then(([accs, crds, cats, txs]) => {
+      if (cancelled) return;
+      setAccounts(accs);
+      setCards(crds);
+      setCategories(cats);
+      setTransactions(txs);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [db, isReady, revision]);
+
+  const yearMonth = formatYearMonth(selectedYM.year, selectedYM.month);
+  const isCurrentMonth =
+    selectedYM.year === currentYear && selectedYM.month === currentMonth;
+
+  const accountMap = useMemo(
+    () => new Map(accounts.map((a) => [a.id, a.name])),
+    [accounts],
+  );
+  const cardMap = useMemo(
+    () => new Map(cards.map((c) => [c.id, c.name])),
+    [cards],
+  );
+  const categoryMap = useMemo(
+    () => new Map(categories.map((c) => [c.id, c.name])),
+    [categories],
+  );
+
+  const filteredTransactions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+
+    return transactions
+      .filter((tx) => {
+        const effDate = getEffectiveTransactionDate(tx);
+        if (getYearMonthFromIsoDate(effDate) !== yearMonth) return false;
+
+        if (statusFilter === 'paid' && !tx.isPaid) return false;
+        if (statusFilter === 'pending' && tx.isPaid) return false;
+
+        if (typeFilter !== 'all' && tx.type !== typeFilter) return false;
+
+        if (sourceFilter.startsWith('acc:')) {
+          const accId = sourceFilter.slice(4);
+          if (tx.accountId !== accId) return false;
+        } else if (sourceFilter.startsWith('card:')) {
+          const cardId = sourceFilter.slice(5);
+          if (tx.cardId !== cardId) return false;
+        }
+
+        if (categoryFilter !== 'all' && tx.categoryId !== categoryFilter) {
+          return false;
+        }
+
+        if (q) {
+          const sourceLabel = tx.cardId
+            ? (cardMap.get(tx.cardId) ?? '')
+            : tx.accountId
+              ? (accountMap.get(tx.accountId) ?? '')
+              : '';
+          const catLabel = tx.categoryId
+            ? (categoryMap.get(tx.categoryId) ?? '')
+            : '';
+          const haystack =
+            `${tx.description} ${sourceLabel} ${catLabel}`.toLowerCase();
+          if (!haystack.includes(q)) return false;
+        }
+
+        return true;
+      })
+      .sort((a, b) =>
+        getEffectiveTransactionDate(b).localeCompare(
+          getEffectiveTransactionDate(a),
+        ),
+      );
+  }, [
+    transactions,
+    yearMonth,
+    statusFilter,
+    typeFilter,
+    sourceFilter,
+    categoryFilter,
+    searchQuery,
+    accountMap,
+    cardMap,
+    categoryMap,
+  ]);
+
+  const totals = useMemo(() => {
+    let incomeCents = 0;
+    let expenseCents = 0;
+    for (const tx of filteredTransactions) {
+      if (tx.type === 'income') {
+        incomeCents = addCents(incomeCents, tx.amountCents);
+      } else if (tx.type === 'expense' || tx.type === 'card_expense') {
+        expenseCents = addCents(expenseCents, tx.amountCents);
+      }
+    }
+    return {
+      incomeCents,
+      expenseCents,
+      netCents: incomeCents - expenseCents,
+    };
+  }, [filteredTransactions]);
+
+  const activeAdvancedCount =
+    (sourceFilter !== 'all' ? 1 : 0) +
+    (categoryFilter !== 'all' ? 1 : 0) +
+    (typeFilter !== 'all' ? 1 : 0);
+
+  const hasAnyFilter =
+    searchQuery.trim().length > 0 ||
+    statusFilter !== 'all' ||
+    activeAdvancedCount > 0;
+
+  const clearAllFilters = () => {
+    setSearchQuery('');
+    setStatusFilter('all');
+    setTypeFilter('all');
+    setSourceFilter('all');
+    setCategoryFilter('all');
+  };
+
+  const handleTogglePaid = async (tx: Transaction) => {
+    const nextPaid = !tx.isPaid;
+    await setTransactionPaid(db, tx.id, nextPaid);
+    notifyDataChanged();
+
+    if (nextPaid) {
+      setPaidToast(`"${tx.description}" marcada como paga.`);
+      window.setTimeout(() => {
+        setPaidToast((current) =>
+          current === `"${tx.description}" marcada como paga.` ? null : current,
+        );
+      }, 2200);
+    }
+  };
+
+  const handleDelete = async (tx: Transaction) => {
+    await deleteTransaction(db, tx.id);
+    notifyDataChanged();
+  };
+
+  return (
+    <section
+      aria-label="Extrato e Lançamentos"
+      className="flex flex-col gap-3.5 px-4 pt-4 pb-6"
+    >
+      {/* Seletor de Mês */}
+      <MonthSelector
+        year={selectedYM.year}
+        month={selectedYM.month}
+        isCurrentMonth={isCurrentMonth}
+        onPrevMonth={() =>
+          setSelectedYM((p) => addMonthsToYearMonth(p.year, p.month, -1))
+        }
+        onNextMonth={() =>
+          setSelectedYM((p) => addMonthsToYearMonth(p.year, p.month, 1))
+        }
+        onResetToToday={() =>
+          setSelectedYM({ year: currentYear, month: currentMonth })
+        }
+      />
+
+      {/* Toast Lottie ao dar baixa */}
+      {paidToast && (
+        <div className="card-surface flex items-center gap-2.5 rounded-2xl px-3.5 py-2.5">
+          <LottieBadge
+            animationData={checkCalmData}
+            size={34}
+            loop={false}
+            ariaLabel="Baixa confirmada"
+          />
+          <span className="text-xs font-semibold text-ink">{paidToast}</span>
+        </div>
+      )}
+
+      {/* Barra de Busca + Botão Filtros */}
+      <div className="flex items-center gap-2">
+        <div
+          className="flex min-h-12 flex-1 items-center gap-2 rounded-xl border px-3"
+          style={{
+            backgroundColor: 'var(--color-bg-surface)',
+            borderColor: 'var(--color-border-subtle)',
+          }}
+        >
+          <Search
+            className="h-4 w-4 shrink-0 text-muted"
+            aria-hidden="true"
+          />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Buscar lançamento, conta ou categoria..."
+            aria-label="Buscar lançamentos"
+            className="w-full bg-transparent text-xs text-ink outline-none placeholder:text-muted"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Limpar busca"
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-muted"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowAdvancedFilters((v) => !v)}
+          aria-label="Filtros avançados"
+          aria-expanded={showAdvancedFilters}
+          className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border transition-colors active:scale-95"
+          style={{
+            backgroundColor:
+              showAdvancedFilters || activeAdvancedCount > 0
+                ? 'var(--color-brand-soft)'
+                : 'var(--color-bg-surface)',
+            borderColor:
+              showAdvancedFilters || activeAdvancedCount > 0
+                ? 'var(--color-brand)'
+                : 'var(--color-border-subtle)',
+            color:
+              showAdvancedFilters || activeAdvancedCount > 0
+                ? 'var(--color-brand)'
+                : 'var(--color-text-primary)',
+          }}
+        >
+          <Filter className="h-5 w-5" aria-hidden="true" />
+          {activeAdvancedCount > 0 && (
+            <span
+              className="absolute -top-1 -right-1 flex h-5 min-w-5 items-center justify-center rounded-full px-1 text-[10px] font-bold"
+              style={{
+                backgroundColor: 'var(--color-brand)',
+                color: 'var(--color-text-on-brand)',
+              }}
+            >
+              {activeAdvancedCount}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {/* Chips rápidos de Status (pílulas limpas) */}
+      <div className="grid grid-cols-3 gap-2">
+        {(
+          [
+            { id: 'all', label: 'Últimas' },
+            { id: 'pending', label: 'Pendentes' },
+            { id: 'paid', label: 'Pagas' },
+          ] as const
+        ).map((item) => {
+          const active = statusFilter === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setStatusFilter(item.id)}
+              className="flex min-h-10 items-center justify-center rounded-full text-xs font-semibold transition-all active:scale-95"
+              style={{
+                backgroundColor: active
+                  ? 'var(--color-brand)'
+                  : 'var(--color-bg-surface)',
+                color: active
+                  ? 'var(--color-text-on-brand)'
+                  : 'var(--color-text-secondary)',
+              }}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Painel de Filtros Avançados (Tipo, Conta/Cartão, Categoria) */}
+      {showAdvancedFilters && (
+        <div className="card-surface flex flex-col gap-3 rounded-2xl p-3.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wider text-muted">
+              Filtrar por
+            </span>
+            {hasAnyFilter && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="text-xs font-semibold"
+                style={{ color: 'var(--color-brand)' }}
+              >
+                Limpar tudo
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-4 gap-1.5">
+            {(
+              [
+                { id: 'all', label: 'Todos' },
+                { id: 'income', label: 'Receita' },
+                { id: 'expense', label: 'Despesa' },
+                { id: 'card_expense', label: 'Cartão' },
+              ] as const
+            ).map((opt) => {
+              const active = typeFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setTypeFilter(opt.id)}
+                  className="min-h-10 rounded-xl border text-[11px] font-semibold"
+                  style={{
+                    backgroundColor: active
+                      ? 'var(--color-brand)'
+                      : 'var(--color-bg-app)',
+                    borderColor: active
+                      ? 'var(--color-brand)'
+                      : 'var(--color-border-subtle)',
+                    color: active
+                      ? 'var(--color-text-on-brand)'
+                      : 'var(--color-text-secondary)',
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-semibold text-muted">
+                Conta ou Cartão
+              </span>
+              <select
+                value={sourceFilter}
+                onChange={(e) => setSourceFilter(e.target.value)}
+                className="min-h-11 rounded-xl border px-2 text-xs text-ink"
+                style={{
+                  backgroundColor: 'var(--color-bg-app)',
+                  borderColor: 'var(--color-border-subtle)',
+                }}
+              >
+                <option value="all">Todas</option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={`acc:${a.id}`}>
+                    Conta: {a.name}
+                  </option>
+                ))}
+                {cards.map((c) => (
+                  <option key={c.id} value={`card:${c.id}`}>
+                    Cartão: {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-semibold text-muted">
+                Categoria
+              </span>
+              <select
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+                className="min-h-11 rounded-xl border px-2 text-xs text-ink"
+                style={{
+                  backgroundColor: 'var(--color-bg-app)',
+                  borderColor: 'var(--color-border-subtle)',
+                }}
+              >
+                <option value="all">Todas</option>
+                {categories.map((cat) => (
+                  <option key={cat.id} value={cat.id}>
+                    {cat.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </div>
+      )}
+
+      {/* Resumo do Recorte Filtrado */}
+      <div className="card-surface grid grid-cols-3 gap-2 rounded-2xl px-3.5 py-3">
+        <div>
+          <p className="text-[10px] font-semibold uppercase text-muted">
+            Entradas
+          </p>
+          <p
+            className={`tabular-money mt-0.5 text-xs font-bold transition-[filter] duration-200 ${
+              isHidden ? 'select-none blur-md' : ''
+            }`}
+            style={{ color: 'var(--color-positive)' }}
+          >
+            {formatCents(totals.incomeCents)}
+          </p>
+        </div>
+        <div className="text-center">
+          <p className="text-[10px] font-semibold uppercase text-muted">
+            Saídas
+          </p>
+          <p
+            className={`tabular-money mt-0.5 text-xs font-bold transition-[filter] duration-200 ${
+              isHidden ? 'select-none blur-md' : ''
+            }`}
+            style={{ color: 'var(--color-negative)' }}
+          >
+            {formatCents(totals.expenseCents)}
+          </p>
+        </div>
+        <div className="text-right">
+          <p className="text-[10px] font-semibold uppercase text-muted">
+            Balanço
+          </p>
+          <p
+            className={`tabular-money mt-0.5 text-xs font-bold transition-[filter] duration-200 ${
+              isHidden ? 'select-none blur-md' : ''
+            }`}
+            style={{
+              color:
+                totals.netCents >= 0
+                  ? 'var(--color-text-primary)'
+                  : 'var(--color-negative)',
+            }}
+          >
+            {formatCents(totals.netCents)}
+          </p>
+        </div>
+      </div>
+
+      {/* Lista unificada estilo Movimentações de Banco com divisores sutis */}
+      {filteredTransactions.length === 0 ? (
+        <div className="card-surface flex flex-col items-center rounded-[26px] px-5 py-8 text-center">
+          <p className="text-sm font-bold text-ink">
+            Nenhuma movimentação encontrada
+          </p>
+          <p className="mt-1 text-xs text-muted">
+            {hasAnyFilter
+              ? 'Tente ajustar os filtros ou a busca para ver outros registros.'
+              : 'Este mês ainda não possui movimentações registradas.'}
+          </p>
+
+          <div className="mt-4 flex w-full flex-col gap-2">
+            {hasAnyFilter && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="flex min-h-11 w-full items-center justify-center rounded-full text-xs font-semibold text-ink"
+                style={{ backgroundColor: 'var(--color-bg-app)' }}
+              >
+                Limpar filtros
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenQuickAdd}
+              className="flex min-h-12 w-full items-center justify-center gap-2 rounded-full text-sm font-bold"
+              style={{
+                backgroundColor: 'var(--color-brand)',
+                color: 'var(--color-text-on-brand)',
+              }}
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>Novo lançamento</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="card-surface overflow-hidden rounded-[26px]">
+          <div className="flex items-center justify-between px-4 pt-4 pb-2">
+            <h2 className="text-sm font-bold text-ink">Movimentações</h2>
+            <span className="text-xs text-muted">
+              Toque em um item para ações
+            </span>
+          </div>
+          <div
+            className="divide-y"
+            style={{ borderColor: 'var(--color-border-subtle)' }}
+          >
+            {filteredTransactions.map((tx) => {
+              const sourceName = tx.cardId
+                ? (cardMap.get(tx.cardId) ?? 'Cartão')
+                : tx.accountId
+                  ? (accountMap.get(tx.accountId) ?? 'Conta')
+                  : 'Sem conta';
+              const categoryName = tx.categoryId
+                ? (categoryMap.get(tx.categoryId) ?? 'Indefinido')
+                : 'Indefinido';
+
+              return (
+                <div
+                  key={tx.id}
+                  style={{ borderColor: 'var(--color-border-subtle)' }}
+                >
+                  <TransactionRow
+                    transaction={tx}
+                    sourceName={sourceName}
+                    categoryName={categoryName}
+                    todayIso={todayIso}
+                    isHidden={isHidden}
+                    onTogglePaid={handleTogglePaid}
+                    onDelete={handleDelete}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

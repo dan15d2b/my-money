@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: what-money-backend
+    runtime: node
+    rootDir: server
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "3001"
+      - key: ALLOWED_ORIGIN
+        value: "*"
+      - key: AI_PROVIDER
+        value: "gemini"
+      - key: AI_MODEL
+        value: "gemini-3.5-flash-lite"
+      - key: AI_API_KEY
+        sync: false
+      - key: PLUGGY_CLIENT_ID
+        sync: false
+      - key: PLUGGY_CLIENT_SECRET
+        sync: false
+      - key: PLUGGY_SANDBOX
+        value: "false"

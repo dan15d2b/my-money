@@ -1,0 +1,171 @@
+/* Tokens oficiais My Money — Inspirados em bancos digitais reais (Wise Dark + Sicoob/Neon Light) */
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Superfícies — Carvão fosco puro (sem tom azulado genérico) */
+  --color-bg-app: #0d100e;
+  --color-bg-surface: #161a17;
+  --color-bg-elevated: #1e231f;
+  --color-bg-outer: #070908;
+  --color-hero-band: #0d100e;
+  --color-hero-text: #f4f7f5;
+  --color-hero-muted: rgba(244, 247, 245, 0.68);
+  --color-border-subtle: rgba(255, 255, 255, 0.06);
+  --color-border-strong: rgba(255, 255, 255, 0.12);
+  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.28);
+  --shadow-floating: 0 12px 32px rgba(0, 0, 0, 0.48);
+  --shadow-fab: 0 8px 22px rgba(6, 177, 107, 0.34);
+
+  /* Vidro translúcido (Floating BottomNav Liquid Glass) */
+  --glass-bg: rgba(22, 26, 23, 0.76);
+  --glass-border: rgba(255, 255, 255, 0.14);
+  --glass-active: rgba(255, 255, 255, 0.1);
+
+  /* Textos */
+  --color-text-primary: #f4f7f5;
+  --color-text-secondary: #9aa59f;
+  --color-text-on-brand: #ffffff;
+
+  /* Marca oficial padrão: Verde My Money (#06B16B) */
+  --color-brand: #06b16b;
+  --color-brand-hover: #05965b;
+  --color-brand-soft: rgba(6, 177, 107, 0.15);
+
+  /* Semântica Financeira */
+  --color-positive: #10b981;
+  --color-positive-soft: rgba(16, 185, 129, 0.14);
+  --color-negative: #f43f5e;
+  --color-negative-soft: rgba(244, 63, 94, 0.14);
+  --color-warning: #f59e0b;
+  --color-warning-soft: rgba(245, 158, 11, 0.14);
+  --color-projection: #6366f1;
+  --color-projection-soft: rgba(99, 102, 241, 0.14);
+
+  /* Curvas de animação tátil */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* Superfícies — Claro arejado estilo Sicoob / Neon */
+  --color-bg-app: #f3f6f5;
+  --color-bg-surface: #ffffff;
+  --color-bg-elevated: #ffffff;
+  --color-bg-outer: #e4ebe8;
+  --color-hero-band: #058e57;
+  --color-hero-text: #ffffff;
+  --color-hero-muted: rgba(255, 255, 255, 0.82);
+  --color-border-subtle: rgba(15, 23, 42, 0.06);
+  --color-border-strong: rgba(15, 23, 42, 0.12);
+  --shadow-card: 0 2px 12px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --shadow-floating: 0 10px 30px rgba(15, 23, 42, 0.12);
+  --shadow-fab: 0 8px 20px rgba(5, 142, 87, 0.28);
+
+  /* Vidro translúcido (Floating BottomNav Liquid Glass) */
+  --glass-bg: rgba(255, 255, 255, 0.82);
+  --glass-border: rgba(15, 23, 42, 0.08);
+  --glass-active: rgba(6, 177, 107, 0.12);
+
+  /* Textos */
+  --color-text-primary: #101915;
+  --color-text-secondary: #5c6b64;
+  --color-text-on-brand: #ffffff;
+
+  /* Marca oficial padrão: Verde My Money */
+  --color-brand: #058e57;
+  --color-brand-hover: #047447;
+  --color-brand-soft: rgba(5, 142, 87, 0.11);
+
+  /* Semântica Financeira */
+  --color-positive: #059669;
+  --color-positive-soft: rgba(5, 150, 105, 0.1);
+  --color-negative: #e11d48;
+  --color-negative-soft: rgba(225, 29, 72, 0.1);
+  --color-warning: #d97706;
+  --color-warning-soft: rgba(217, 119, 6, 0.12);
+  --color-projection: #4f46e5;
+  --color-projection-soft: rgba(79, 70, 229, 0.1);
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* Presets de cor personalizáveis pelo usuário */
+[data-theme='dark'][data-accent='cyan'] {
+  --color-brand: #0ea5e9;
+  --color-brand-hover: #0284c7;
+  --color-brand-soft: rgba(14, 165, 233, 0.14);
+  --shadow-fab: 0 8px 20px rgba(14, 165, 233, 0.32);
+}
+[data-theme='light'][data-accent='cyan'] {
+  --color-brand: #0284c7;
+  --color-brand-hover: #0369a1;
+  --color-brand-soft: rgba(2, 132, 199, 0.1);
+  --color-hero-band: #0284c7;
+  --glass-active: rgba(2, 132, 199, 0.12);
+  --shadow-fab: 0 8px 20px rgba(2, 132, 199, 0.28);
+}
+
+[data-theme='dark'][data-accent='royal'] {
+  --color-brand: #3b82f6;
+  --color-brand-hover: #2563eb;
+  --color-brand-soft: rgba(59, 130, 246, 0.14);
+  --shadow-fab: 0 8px 20px rgba(59, 130, 246, 0.32);
+}
+[data-theme='light'][data-accent='royal'] {
+  --color-brand: #2563eb;
+  --color-brand-hover: #1d4ed8;
+  --color-brand-soft: rgba(37, 99, 235, 0.1);
+  --color-hero-band: #1d4ed8;
+  --glass-active: rgba(37, 99, 235, 0.12);
+  --shadow-fab: 0 8px 20px rgba(37, 99, 235, 0.28);
+}
+
+[data-theme='dark'][data-accent='emerald'] {
+  --color-brand: #06b16b;
+  --color-brand-hover: #05965b;
+  --color-brand-soft: rgba(6, 177, 107, 0.15);
+  --shadow-fab: 0 8px 22px rgba(6, 177, 107, 0.34);
+}
+[data-theme='light'][data-accent='emerald'] {
+  --color-brand: #058e57;
+  --color-brand-hover: #047447;
+  --color-brand-soft: rgba(5, 142, 87, 0.11);
+  --color-hero-band: #058e57;
+  --glass-active: rgba(5, 142, 87, 0.12);
+  --shadow-fab: 0 8px 20px rgba(5, 142, 87, 0.28);
+}
+
+[data-theme='dark'][data-accent='indigo'] {
+  --color-brand: #6366f1;
+  --color-brand-hover: #4f46e5;
+  --color-brand-soft: rgba(99, 102, 241, 0.15);
+  --shadow-fab: 0 8px 20px rgba(99, 102, 241, 0.32);
+}
+[data-theme='light'][data-accent='indigo'] {
+  --color-brand: #4f46e5;
+  --color-brand-hover: #4338ca;
+  --color-brand-soft: rgba(79, 70, 229, 0.1);
+  --color-hero-band: #4338ca;
+  --glass-active: rgba(79, 70, 229, 0.12);
+  --shadow-fab: 0 8px 20px rgba(79, 70, 229, 0.28);
+}
+
+[data-theme='dark'][data-accent='slate'] {
+  --color-brand: #e4e8e5;
+  --color-brand-hover: #cbd5d0;
+  --color-brand-soft: rgba(228, 232, 229, 0.12);
+  --color-text-on-brand: #0d100e;
+  --shadow-fab: 0 8px 20px rgba(0, 0, 0, 0.35);
+}
+[data-theme='light'][data-accent='slate'] {
+  --color-brand: #18181b;
+  --color-brand-hover: #09090b;
+  --color-brand-soft: rgba(24, 24, 27, 0.08);
+  --color-hero-band: #18181b;
+  --glass-active: rgba(24, 24, 27, 0.09);
+  --color-text-on-brand: #ffffff;
+  --shadow-fab: 0 8px 20px rgba(24, 24, 27, 0.24);
+}
