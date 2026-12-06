@@ -2,6 +2,7 @@ import { lazy, Suspense, useState } from 'react';
 import { ThemeProvider } from './context/ThemeContext';
 import { DatabaseProvider } from './context/DatabaseContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { CloudSyncProvider } from './context/CloudSyncContext';
 import { EntitlementProvider } from './context/EntitlementContext';
 import { PrivacyProvider } from './context/PrivacyContext';
 import { SecurityProvider, useSecurity } from './context/SecurityContext';
@@ -219,13 +220,15 @@ export function App() {
     <ThemeProvider>
       <DatabaseProvider>
         <AuthProvider>
-          <EntitlementProvider>
-            <PrivacyProvider>
-              <SecurityProvider>
-                <AppShell />
-              </SecurityProvider>
-            </PrivacyProvider>
-          </EntitlementProvider>
+          <CloudSyncProvider>
+            <EntitlementProvider>
+              <PrivacyProvider>
+                <SecurityProvider>
+                  <AppShell />
+                </SecurityProvider>
+              </PrivacyProvider>
+            </EntitlementProvider>
+          </CloudSyncProvider>
         </AuthProvider>
       </DatabaseProvider>
     </ThemeProvider>

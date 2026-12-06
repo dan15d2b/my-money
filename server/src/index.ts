@@ -119,10 +119,17 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
 
 app.post('/api/pluggy/connect-token', async (req: Request, res: Response) => {
   try {
-    const body = req.body as { itemId?: unknown };
+    const body = req.body as { itemId?: unknown; clientUserId?: unknown };
     const itemId =
       typeof body?.itemId === 'string' ? body.itemId.trim() : undefined;
-    const tokenPayload = await createPluggyConnectToken(itemId);
+    const clientUserId =
+      typeof body?.clientUserId === 'string'
+        ? body.clientUserId.trim()
+        : undefined;
+    const tokenPayload = await createPluggyConnectToken({
+      itemId,
+      clientUserId,
+    });
     res.json(tokenPayload);
   } catch (err: unknown) {
     res.status(502).json({
@@ -136,14 +143,15 @@ app.post('/api/pluggy/connect-token', async (req: Request, res: Response) => {
 
 app.post('/api/pluggy/sync', async (req: Request, res: Response) => {
   try {
-    const body = req.body as { itemId?: unknown };
+    const body = req.body as { itemId?: unknown; forceRefresh?: unknown };
     const itemId = typeof body?.itemId === 'string' ? body.itemId.trim() : '';
+    const forceRefresh = body?.forceRefresh === true;
     if (!itemId) {
       res.status(400).json({ error: 'Informe o itemId da conexão bancária.' });
       return;
     }
 
-    const syncPayload = await syncPluggyItem(itemId);
+    const syncPayload = await syncPluggyItem(itemId, { forceRefresh });
     res.json(syncPayload);
   } catch (err: unknown) {
     res.status(502).json({

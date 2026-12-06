@@ -5,6 +5,8 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Cloud,
+  CloudOff,
   Crown,
   Eye,
   EyeOff,
@@ -23,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { useCloudSync } from '../../context/CloudSyncContext';
 import { useDatabase } from '../../context/DatabaseContext';
 import { useEntitlements } from '../../context/EntitlementContext';
 import { usePrivacy } from '../../context/PrivacyContext';
@@ -79,6 +82,12 @@ export function SettingsModal({
   onOpenOpenFinance,
 }: SettingsModalProps) {
   const { profile, completeOrUpdateProfile, signOutAccount } = useAuth();
+  const {
+    status: cloudStatus,
+    lastSyncedAt: cloudLastSyncedAt,
+    errorMessage: cloudError,
+    syncNow: syncCloudNow,
+  } = useCloudSync();
   const { db, driverName, isReady, revision, notifyDataChanged } =
     useDatabase();
   const {
@@ -387,6 +396,62 @@ export function SettingsModal({
                   </button>
                 </div>
               )}
+
+              {/* Status da Sincronização em Nuvem (PC <-> Celular) */}
+              <div
+                className="flex items-center justify-between gap-2 rounded-xl px-3 py-2"
+                style={{ backgroundColor: 'var(--color-bg-app)' }}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  {cloudStatus === 'offline' || cloudStatus === 'error' ? (
+                    <CloudOff
+                      className="h-3.5 w-3.5 shrink-0"
+                      style={{
+                        color:
+                          cloudStatus === 'error'
+                            ? 'var(--color-negative)'
+                            : 'var(--color-text-muted)',
+                      }}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Cloud
+                      className="h-3.5 w-3.5 shrink-0"
+                      style={{ color: 'var(--color-positive)' }}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <p className="truncate text-[11px] font-medium text-muted">
+                    {cloudStatus === 'syncing'
+                      ? 'Sincronizando entre seus aparelhos...'
+                      : cloudStatus === 'synced'
+                        ? `Nuvem ativa (PC e celular)${
+                            cloudLastSyncedAt
+                              ? ` · ${new Date(cloudLastSyncedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`
+                              : ''
+                          }`
+                        : cloudStatus === 'offline'
+                          ? 'Offline · sincroniza ao reconectar'
+                          : cloudStatus === 'error'
+                            ? cloudError || 'Erro na sincronização em nuvem'
+                            : 'Sincronização em nuvem pronta'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={cloudStatus === 'syncing'}
+                  onClick={() => void syncCloudNow()}
+                  aria-label="Sincronizar conta agora"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:text-ink disabled:opacity-40"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      cloudStatus === 'syncing' ? 'animate-spin' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
+              </div>
             </div>
           )}
 

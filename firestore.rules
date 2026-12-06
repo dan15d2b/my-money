@@ -1,0 +1,284 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (what-money-b3e41 — Cloud Firestore Standard)
+// ===============================================================
+//
+// Strictly single-owner personal finance offline-first sync model.
+// Every user document and subcollection is isolated under /users/{userId}
+// and accessible ONLY by the authenticated Firebase user whose UID
+// matches {userId}. All other paths are denied by default.
+//
+// 1. Collection: users
+//    Document ID: {userId} (Firebase Auth UID) — optional root metadata doc
+//    Fields:
+//      - email: string | null (optional, <= 254 chars, valid email if non-empty)
+//      - firstName: string | null (optional, <= 100 chars)
+//      - lastName: string | null (optional, <= 100 chars)
+//      - phone: string | null (optional, <= 32 chars)
+//      - updatedAt: timestamp | int | float | string (required, >= 0 if numeric, 1..64 chars if string)
+//      - deviceId: string | null (optional, <= 128 chars)
+//
+// 2. Collection: users/{userId}/sync
+//    Document ID: {docId} (MUST be 'core')
+//    Fields:
+//      - accounts: map | list | null (optional, <= 200 entries)
+//      - creditCards: map | list | null (optional, <= 100 entries)
+//      - categories: map | list | null (optional, <= 300 entries)
+//      - goals: map | list | null (optional, <= 200 entries)
+//      - openFinanceConnections: map | list | null (optional, <= 100 entries)
+//      - deletedAccountIds: map | list | null (optional, <= 500 entries)
+//      - deletedCardIds: map | list | null (optional, <= 500 entries)
+//      - deletedCategoryIds: map | list | null (optional, <= 1000 entries)
+//      - deletedGoalIds: map | list | null (optional, <= 500 entries)
+//      - profile: map | null (optional, <= 30 entries; if uid present, must equal userId)
+//      - updatedAt: timestamp | int | float | string (required, >= 0 if numeric, 1..64 chars if string)
+//      - updatedByDevice: string | null (optional, <= 128 chars)
+//      - schemaVersion: int (optional, 1..1000)
+//
+// 3. Collection: users/{userId}/txMonths
+//    Document ID: {yearMonth} (MUST match ^[0-9]{4}-(0[1-9]|1[0-2])$)
+//    Fields:
+//      - yearMonth: string (optional on create, immutable once set, MUST equal {yearMonth} doc ID)
+//      - items: map (required, <= 2000 entries — monthly transactions keyed by transaction ID)
+//      - deletedIds: map | list | null (optional, <= 2000 entries)
+//      - updatedAt: timestamp | int | float | string (required, >= 0 if numeric, 1..64 chars if string)
+//      - updatedByDevice: string | null (optional, <= 128 chars)
+//      - schemaVersion: int (optional, 1..1000)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is authenticated via Firebase Auth
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the {userId} namespace
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify uid field matches the authenticated user on create (if present)
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field cannot be altered on update (if present)
+    function uidNotModified() {
+      return !('uid' in resource.data)
+        ? (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid)
+        : (('uid' in request.resource.data) && request.resource.data.uid == resource.data.uid);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that required fields exist on the document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate email format with RFC-safe upper length bound
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate YYYY-MM document ID format (valid calendar months 01..12)
+    function isValidYearMonth(yearMonth) {
+      return yearMonth is string &&
+        yearMonth.matches("^[0-9]{4}-(0[1-9]|1[0-2])$");
+    }
+
+    // Validate sync timestamp value (Firestore timestamp, non-negative epoch number, or bounded ISO string)
+    function isValidTimestampLike(val) {
+      return val is timestamp ||
+        (val is int && val >= 0) ||
+        (val is float && val >= 0) ||
+        (val is string && val.size() >= 1 && val.size() <= 64);
+    }
+
+    // Validate optional nullable string with strict length cap
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // Validate optional nullable email field (allows empty string if cleared)
+    function isValidOptionalEmail(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is string && (data[field].size() == 0 || isValidEmail(data[field])));
+    }
+
+    // Validate optional integer schemaVersion
+    function isValidOptionalSchemaVersion(data) {
+      return !('schemaVersion' in data) ||
+        (data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 1000);
+    }
+
+    // Validate optional map or list collection payload with size limit (offline-first sync friendly)
+    function isValidOptionalCollectionPayload(data, field, maxSize) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is map && data[field].size() <= maxSize) ||
+        (data[field] is list && data[field].size() <= maxSize);
+    }
+
+    // Validate optional profile map embedded in sync/core
+    function isValidOptionalProfileMap(data, userId) {
+      return !('profile' in data) ||
+        data.profile == null ||
+        (
+          data.profile is map &&
+          data.profile.size() <= 30 &&
+          !('role' in data.profile) &&
+          !('isAdmin' in data.profile) &&
+          !('admin' in data.profile) &&
+          (!('uid' in data.profile) || data.profile.uid == userId) &&
+          (!('email' in data.profile) || data.profile.email == null || (data.profile.email is string && (data.profile.email.size() == 0 || isValidEmail(data.profile.email)))) &&
+          (!('firstName' in data.profile) || data.profile.firstName == null || (data.profile.firstName is string && data.profile.firstName.size() <= 100)) &&
+          (!('lastName' in data.profile) || data.profile.lastName == null || (data.profile.lastName is string && data.profile.lastName.size() <= 100)) &&
+          (!('phone' in data.profile) || data.profile.phone == null || (data.profile.phone is string && data.profile.phone.size() <= 32)) &&
+          (!('photoUrl' in data.profile) || data.profile.photoUrl == null || (data.profile.photoUrl is string && data.profile.photoUrl.size() <= 2048)) &&
+          (!('provider' in data.profile) || data.profile.provider == null || (data.profile.provider is string && data.profile.provider.size() <= 32)) &&
+          (!('emailVerified' in data.profile) || data.profile.emailVerified is bool) &&
+          (!('profileCompleted' in data.profile) || data.profile.profileCompleted is bool) &&
+          (!('updatedAt' in data.profile) || isValidTimestampLike(data.profile.updatedAt))
+        );
+    }
+
+    // ===============================================================
+    // Domain Validators (MUST be called in BOTH create and update)
+    // ===============================================================
+
+    // Validator for /users/{userId}
+    function isValidUserDoc(data) {
+      return hasOnlyAllowedFields([
+          'email',
+          'firstName',
+          'lastName',
+          'phone',
+          'updatedAt',
+          'deviceId'
+        ]) &&
+        hasRequiredFields(['updatedAt']) &&
+        isValidTimestampLike(data.updatedAt) &&
+        isValidOptionalEmail(data, 'email') &&
+        isValidOptionalString(data, 'firstName', 100) &&
+        isValidOptionalString(data, 'lastName', 100) &&
+        isValidOptionalString(data, 'phone', 32) &&
+        isValidOptionalString(data, 'deviceId', 128);
+    }
+
+    // Validator for /users/{userId}/sync/core
+    function isValidSyncCoreDoc(data, userId) {
+      return hasOnlyAllowedFields([
+          'accounts',
+          'creditCards',
+          'categories',
+          'goals',
+          'openFinanceConnections',
+          'deletedAccountIds',
+          'deletedCardIds',
+          'deletedCategoryIds',
+          'deletedGoalIds',
+          'profile',
+          'updatedAt',
+          'updatedByDevice',
+          'schemaVersion'
+        ]) &&
+        hasRequiredFields(['updatedAt']) &&
+        isValidTimestampLike(data.updatedAt) &&
+        isValidOptionalString(data, 'updatedByDevice', 128) &&
+        isValidOptionalSchemaVersion(data) &&
+        isValidOptionalCollectionPayload(data, 'accounts', 200) &&
+        isValidOptionalCollectionPayload(data, 'creditCards', 100) &&
+        isValidOptionalCollectionPayload(data, 'categories', 300) &&
+        isValidOptionalCollectionPayload(data, 'goals', 200) &&
+        isValidOptionalCollectionPayload(data, 'openFinanceConnections', 100) &&
+        isValidOptionalCollectionPayload(data, 'deletedAccountIds', 500) &&
+        isValidOptionalCollectionPayload(data, 'deletedCardIds', 500) &&
+        isValidOptionalCollectionPayload(data, 'deletedCategoryIds', 1000) &&
+        isValidOptionalCollectionPayload(data, 'deletedGoalIds', 500) &&
+        isValidOptionalProfileMap(data, userId);
+    }
+
+    // Validator for /users/{userId}/txMonths/{yearMonth}
+    function isValidTxMonthDoc(data, yearMonth) {
+      return hasOnlyAllowedFields([
+          'yearMonth',
+          'items',
+          'deletedIds',
+          'updatedAt',
+          'updatedByDevice',
+          'schemaVersion'
+        ]) &&
+        hasRequiredFields(['items', 'updatedAt']) &&
+        (!('yearMonth' in data) || (data.yearMonth is string && data.yearMonth == yearMonth)) &&
+        data.items is map &&
+        data.items.size() <= 2000 &&
+        isValidOptionalCollectionPayload(data, 'deletedIds', 2000) &&
+        isValidTimestampLike(data.updatedAt) &&
+        isValidOptionalString(data, 'updatedByDevice', 128) &&
+        isValidOptionalSchemaVersion(data);
+    }
+
+    // Ensure yearMonth field cannot be changed or removed once set
+    function isTxMonthImmutableFieldsUnchanged() {
+      return !('yearMonth' in resource.data) ||
+        (('yearMonth' in request.resource.data) && request.resource.data.yearMonth == resource.data.yearMonth);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Root User Metadata Document (contains PII — strictly owner-only)
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && uidUnchanged() && isValidUserDoc(request.resource.data);
+      allow update: if isOwner(userId) && uidNotModified() && isValidUserDoc(request.resource.data);
+      allow delete: if isOwner(userId);
+
+      // 2. Synced Core Financial State (strictly docId == 'core')
+      match /sync/{docId} {
+        allow read: if isOwner(userId) && docId == 'core';
+        allow create: if isOwner(userId) && docId == 'core' && isValidSyncCoreDoc(request.resource.data, userId);
+        allow update: if isOwner(userId) && docId == 'core' && isValidSyncCoreDoc(request.resource.data, userId);
+        allow delete: if isOwner(userId) && docId == 'core';
+      }
+
+      // 3. Monthly Transactions Buckets (YYYY-MM)
+      // Note: `list` checks only `isOwner(userId)` so collection queries on
+      // users/{uid}/txMonths work cleanly while `get`/`create`/`update`/`delete`
+      // strictly enforce valid YYYY-MM document IDs.
+      match /txMonths/{yearMonth} {
+        allow get: if isOwner(userId) && isValidYearMonth(yearMonth);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidYearMonth(yearMonth) && isValidTxMonthDoc(request.resource.data, yearMonth);
+        allow update: if isOwner(userId) && isValidYearMonth(yearMonth) && isValidTxMonthDoc(request.resource.data, yearMonth) && isTxMonthImmutableFieldsUnchanged();
+        allow delete: if isOwner(userId) && isValidYearMonth(yearMonth);
+      }
+    }
+
+    // ===============================================================
+    // Default Deny All Unmatched Paths
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

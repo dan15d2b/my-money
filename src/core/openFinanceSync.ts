@@ -49,6 +49,8 @@ export interface PluggySyncResponse {
   mode: 'pluggy_live' | 'pluggy_sandbox';
   itemId: string;
   institutionName: string;
+  itemStatus?: string;
+  lastUpdatedAt?: string;
   syncedAt: string;
   accounts: PluggyAccountPayload[];
   transactions: PluggyTransactionPayload[];
@@ -151,7 +153,7 @@ export function mapPluggySyncToLocalEntities(params: {
   // Mapeia IDs externos -> IDs locais (contas e cartões)
   const localAccountIdByPluggyId = new Map<string, string>();
   const localCardIdByPluggyId = new Map<string, string>();
-  const isNewBankAccount = new Set<string>();
+  const bankReportedBalanceCentsByAccountId = new Map<string, number>();
 
   const bankPayloads = payload.accounts.filter((a) => a.type === 'BANK');
   const cardPayloads = payload.accounts.filter((a) => a.type === 'CREDIT');
@@ -161,9 +163,8 @@ export function mapPluggySyncToLocalEntities(params: {
     const existing = existingAccountByExtId.get(accPayload.id);
     const localId = existing?.id ?? `acc_pluggy_${sanitizeIdPart(accPayload.id)}`;
     localAccountIdByPluggyId.set(accPayload.id, localId);
-    if (!existing) {
-      isNewBankAccount.add(localId);
-    }
+    const reportedBalanceCents = reaisToCents(accPayload.balance);
+    bankReportedBalanceCentsByAccountId.set(localId, reportedBalanceCents);
 
     const mappedType =
       accPayload.subtype.toUpperCase().includes('SAVING')
@@ -174,9 +175,7 @@ export function mapPluggySyncToLocalEntities(params: {
       id: localId,
       name: accPayload.name.trim() || 'Conta Open Finance',
       type: existing?.type ?? mappedType,
-      initialBalanceCents: existing
-        ? existing.initialBalanceCents
-        : reaisToCents(accPayload.balance),
+      initialBalanceCents: reportedBalanceCents,
       overdraftLimitCents: Math.max(
         0,
         reaisToCents(accPayload.bankData?.overdraftLimit ?? 0),
@@ -233,9 +232,25 @@ export function mapPluggySyncToLocalEntities(params: {
   let skippedDuplicateCount = 0;
   const seenInThisBatch = new Set<string>();
 
-  // Guarda impacto líquido das novas transações pagas em contas recém-criadas
-  // para que o saldo real calculado pelo motor bata exatamente com o saldo reportado pelo banco.
-  const netPaidDeltaByNewAccount = new Map<string, number>();
+  // Calcula o impacto líquido de TODAS as transações pagas (existentes + novas)
+  // em cada conta sincronizada para que o saldo real exibido bata com o centavo exato do banco.
+  const totalPaidDeltaByAccount = new Map<string, number>();
+  for (const tx of existingTransactions) {
+    if (!tx.accountId || !tx.isPaid) continue;
+    if (!bankReportedBalanceCentsByAccountId.has(tx.accountId)) continue;
+    const prevDelta = totalPaidDeltaByAccount.get(tx.accountId) ?? 0;
+    if (tx.type === 'income') {
+      totalPaidDeltaByAccount.set(
+        tx.accountId,
+        addCents(prevDelta, tx.amountCents),
+      );
+    } else if (tx.type === 'expense') {
+      totalPaidDeltaByAccount.set(
+        tx.accountId,
+        subtractCents(prevDelta, tx.amountCents),
+      );
+    }
+  }
 
   for (const txPayload of payload.transactions) {
     if (
@@ -255,8 +270,20 @@ export function mapPluggySyncToLocalEntities(params: {
     if (amountCents === 0) continue;
 
     const isCard = Boolean(localCardId);
+
+    // Em cartões de crédito no Pluggy, valores negativos ou type === 'CREDIT' são pagamentos
+    // de fatura / estornos (não compras). Ignora para não inflar gastos do cartão.
+    if (isCard && (txPayload.type === 'CREDIT' || txPayload.amount < 0)) {
+      continue;
+    }
+
     const isIncome =
-      !isCard && (txPayload.type === 'CREDIT' || txPayload.amount > 0);
+      !isCard &&
+      (txPayload.type === 'CREDIT'
+        ? true
+        : txPayload.type === 'DEBIT'
+          ? false
+          : txPayload.amount > 0);
     const direction: 'income' | 'expense' = isIncome ? 'income' : 'expense';
 
     const match = inferCategoryFromMerchant(
@@ -291,9 +318,9 @@ export function mapPluggySyncToLocalEntities(params: {
     const txDate = extractIsoDate(txPayload.date);
     const isPaid = !isCard && txPayload.status !== 'PENDING';
 
-    if (localAccountId && isNewBankAccount.has(localAccountId) && isPaid) {
-      const prevDelta = netPaidDeltaByNewAccount.get(localAccountId) ?? 0;
-      netPaidDeltaByNewAccount.set(
+    if (localAccountId && isPaid) {
+      const prevDelta = totalPaidDeltaByAccount.get(localAccountId) ?? 0;
+      totalPaidDeltaByAccount.set(
         localAccountId,
         isIncome
           ? addCents(prevDelta, amountCents)
@@ -325,14 +352,16 @@ export function mapPluggySyncToLocalEntities(params: {
     });
   }
 
-  // Ajusta initialBalanceCents das contas recém-criadas para refletir o saldo real exato reportado pelo banco
+  // Reconcilia initialBalanceCents em TODA sincronização (inicial ou atualização)
+  // para refletir o saldo real exato informado pelo banco.
   const accountsToUpsert: Account[] = Array.from(accountsMap.values()).map(
     (acc) => {
-      if (!isNewBankAccount.has(acc.id)) return acc;
-      const netDelta = netPaidDeltaByNewAccount.get(acc.id) ?? 0;
+      const reportedCents = bankReportedBalanceCentsByAccountId.get(acc.id);
+      if (reportedCents === undefined) return acc;
+      const totalDelta = totalPaidDeltaByAccount.get(acc.id) ?? 0;
       return {
         ...acc,
-        initialBalanceCents: subtractCents(acc.initialBalanceCents, netDelta),
+        initialBalanceCents: subtractCents(reportedCents, totalDelta),
       };
     },
   );
@@ -346,16 +375,20 @@ export function mapPluggySyncToLocalEntities(params: {
   };
 }
 
-export async function requestPluggyConnectToken(
-  itemId?: string,
-): Promise<PluggyConnectTokenResponse> {
+export async function requestPluggyConnectToken(params?: {
+  itemId?: string;
+  clientUserId?: string;
+}): Promise<PluggyConnectTokenResponse> {
   const endpoint = `${getBackendBaseUrl()}/api/pluggy/connect-token`;
   let res: Response;
   try {
     res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(itemId ? { itemId } : {}),
+      body: JSON.stringify({
+        ...(params?.itemId ? { itemId: params.itemId } : {}),
+        ...(params?.clientUserId ? { clientUserId: params.clientUserId } : {}),
+      }),
     });
   } catch {
     throw new Error(
@@ -374,6 +407,7 @@ export async function requestPluggyConnectToken(
 
 export async function fetchPluggySyncData(
   itemId: string,
+  options?: { forceRefresh?: boolean },
 ): Promise<PluggySyncResponse> {
   const endpoint = `${getBackendBaseUrl()}/api/pluggy/sync`;
   let res: Response;
@@ -381,7 +415,10 @@ export async function fetchPluggySyncData(
     res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ itemId }),
+      body: JSON.stringify({
+        itemId,
+        forceRefresh: options?.forceRefresh === true,
+      }),
     });
   } catch {
     throw new Error(

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
   ExternalLink,
   Landmark,
   Loader2,
@@ -9,10 +10,13 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import type { PluggyConnect as PluggyConnectInstance } from 'pluggy-connect-sdk';
 import checkCalmData from '../../assets/lottie/checkCalm.json';
 import { ProGate } from '../../components/billing/ProGate';
 import { LottieBadge } from '../../components/motion/LottieBadge';
+import { useAuth } from '../../context/AuthContext';
 import { useDatabase } from '../../context/DatabaseContext';
+import { useTheme } from '../../context/ThemeContext';
 import {
   fetchPluggySyncData,
   mapPluggySyncToLocalEntities,
@@ -52,16 +56,30 @@ function formatSyncTime(iso: string): string {
 
 export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
   const { db, isReady, notifyDataChanged } = useDatabase();
+  const { theme } = useTheme();
+  const { profile } = useAuth();
 
   const [connections, setConnections] = useState<OpenFinanceConnectionRecord[]>(
     [],
   );
+  const connectionsRef = useRef<OpenFinanceConnectionRecord[]>([]);
+  const syncedInSessionRef = useRef<Set<string>>(new Set());
+  const activeWidgetRef = useRef<PluggyConnectInstance | null>(null);
+  const isWidgetOpenRef = useRef(false);
+
+  const [showManualFallback, setShowManualFallback] = useState(false);
   const [manualItemId, setManualItemId] = useState('');
-  const [liveConnectUrl, setLiveConnectUrl] = useState<string | null>(null);
+  const [fallbackConnectUrl, setFallbackConnectUrl] = useState<string | null>(
+    null,
+  );
   const [busyAction, setBusyAction] = useState<'connect' | 'sync' | null>(null);
   const [syncingItemId, setSyncingItemId] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    connectionsRef.current = connections;
+  }, [connections]);
 
   useEffect(() => {
     if (!isOpen || !isReady) return;
@@ -71,6 +89,7 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
       try {
         const parsed = JSON.parse(raw) as OpenFinanceConnectionRecord[];
         if (Array.isArray(parsed)) {
+          connectionsRef.current = parsed;
           setConnections(parsed);
         }
       } catch {
@@ -82,116 +101,217 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
     };
   }, [db, isOpen, isReady]);
 
+  useEffect(() => {
+    return () => {
+      if (isWidgetOpenRef.current && activeWidgetRef.current) {
+        isWidgetOpenRef.current = false;
+        void activeWidgetRef.current.destroy().catch(() => {});
+        activeWidgetRef.current = null;
+      }
+    };
+  }, []);
+
+  const persistConnections = useCallback(
+    async (next: OpenFinanceConnectionRecord[]) => {
+      connectionsRef.current = next;
+      setConnections(next);
+      if (isReady) {
+        await setSetting(db, CONNECTIONS_SETTING_KEY, JSON.stringify(next));
+        await setSetting(
+          db,
+          'pluggy_sync_status',
+          next.length > 0 ? 'connected' : 'not_connected',
+        );
+      }
+    },
+    [db, isReady],
+  );
+
+  const executeSync = useCallback(
+    async (
+      itemId: string,
+      options?: { institutionHint?: string; forceRefresh?: boolean },
+    ) => {
+      if (!isReady) return;
+      const cleanId = itemId.trim();
+      if (!cleanId) return;
+
+      setBusyAction('sync');
+      setSyncingItemId(cleanId);
+      setErrorMessage(null);
+      setSuccessMessage(null);
+
+      try {
+        const payload = await fetchPluggySyncData(cleanId, {
+          forceRefresh: options?.forceRefresh,
+        });
+        const [accounts, cards, categories, transactions] = await Promise.all([
+          listAccounts(db),
+          listCreditCards(db),
+          listCategories(db),
+          listTransactions(db),
+        ]);
+
+        const mapped = mapPluggySyncToLocalEntities({
+          payload,
+          existingAccounts: accounts,
+          existingCards: cards,
+          existingCategories: categories,
+          existingTransactions: transactions,
+        });
+
+        for (const cat of mapped.categoriesToUpsert) {
+          await upsertCategory(db, cat);
+        }
+        for (const acc of mapped.accountsToUpsert) {
+          await upsertAccount(db, acc);
+        }
+        for (const card of mapped.cardsToUpsert) {
+          await upsertCreditCard(db, card);
+        }
+        if (mapped.newTransactions.length > 0) {
+          await insertImportedTransactionsBatch(db, mapped.newTransactions);
+        }
+
+        const resolvedInstitutionName =
+          payload.institutionName &&
+          payload.institutionName !== 'Open Finance Brasil'
+            ? payload.institutionName
+            : options?.institutionHint?.trim() ||
+              payload.institutionName ||
+              'Open Finance Brasil';
+
+        const updatedRecord: OpenFinanceConnectionRecord = {
+          itemId: payload.itemId,
+          institutionName: resolvedInstitutionName,
+          mode: payload.mode,
+          lastSyncedAt: payload.syncedAt,
+          accountsCount: mapped.accountsToUpsert.length,
+          cardsCount: mapped.cardsToUpsert.length,
+        };
+
+        const nextConnections = [
+          updatedRecord,
+          ...connectionsRef.current.filter(
+            (c) => c.itemId !== updatedRecord.itemId,
+          ),
+        ];
+        await persistConnections(nextConnections);
+        notifyDataChanged();
+
+        setManualItemId('');
+        setShowManualFallback(false);
+        setFallbackConnectUrl(null);
+
+        setSuccessMessage(
+          `${resolvedInstitutionName} sincronizado! ${mapped.accountsToUpsert.length} conta(s), ${mapped.cardsToUpsert.length} cartão(ões) e ${mapped.newTransactions.length} novo(s) lançamento(s)` +
+            (mapped.skippedDuplicateCount > 0
+              ? ` (${mapped.skippedDuplicateCount} duplicados ignorados).`
+              : '.'),
+        );
+      } catch (err: unknown) {
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível concluir a sincronização.',
+        );
+      } finally {
+        setBusyAction(null);
+        setSyncingItemId(null);
+      }
+    },
+    [db, isReady, notifyDataChanged, persistConnections],
+  );
+
   if (!isOpen) return null;
 
-  const persistConnections = async (next: OpenFinanceConnectionRecord[]) => {
-    setConnections(next);
-    if (isReady) {
-      await setSetting(db, CONNECTIONS_SETTING_KEY, JSON.stringify(next));
-      await setSetting(
-        db,
-        'pluggy_sync_status',
-        next.length > 0 ? 'connected' : 'not_connected',
-      );
-    }
-  };
-
-  const executeSync = async (itemId: string) => {
-    if (!isReady) return;
-    setBusyAction('sync');
-    setSyncingItemId(itemId);
-    setErrorMessage(null);
-    setSuccessMessage(null);
-
-    try {
-      const payload = await fetchPluggySyncData(itemId);
-      const [accounts, cards, categories, transactions] = await Promise.all([
-        listAccounts(db),
-        listCreditCards(db),
-        listCategories(db),
-        listTransactions(db),
-      ]);
-
-      const mapped = mapPluggySyncToLocalEntities({
-        payload,
-        existingAccounts: accounts,
-        existingCards: cards,
-        existingCategories: categories,
-        existingTransactions: transactions,
-      });
-
-      for (const cat of mapped.categoriesToUpsert) {
-        await upsertCategory(db, cat);
-      }
-      for (const acc of mapped.accountsToUpsert) {
-        await upsertAccount(db, acc);
-      }
-      for (const card of mapped.cardsToUpsert) {
-        await upsertCreditCard(db, card);
-      }
-      if (mapped.newTransactions.length > 0) {
-        await insertImportedTransactionsBatch(db, mapped.newTransactions);
-      }
-
-      const updatedRecord: OpenFinanceConnectionRecord = {
-        itemId: payload.itemId,
-        institutionName: payload.institutionName,
-        mode: payload.mode,
-        lastSyncedAt: payload.syncedAt,
-        accountsCount: mapped.accountsToUpsert.length,
-        cardsCount: mapped.cardsToUpsert.length,
-      };
-
-      const nextConnections = [
-        updatedRecord,
-        ...connections.filter((c) => c.itemId !== updatedRecord.itemId),
-      ];
-      await persistConnections(nextConnections);
-      notifyDataChanged();
-
-      setSuccessMessage(
-        `Sincronizado! ${mapped.accountsToUpsert.length} conta(s), ${mapped.cardsToUpsert.length} cartão(ões) e ${mapped.newTransactions.length} novo(s) lançamento(s) auto-categorizados` +
-          (mapped.skippedDuplicateCount > 0
-            ? ` (${mapped.skippedDuplicateCount} duplicados ignorados).`
-            : '.'),
-      );
-    } catch (err: unknown) {
-      setErrorMessage(
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível concluir a sincronização.',
-      );
-    } finally {
-      setBusyAction(null);
-      setSyncingItemId(null);
-    }
-  };
-
-  const handleStartConnect = async () => {
+  const handleStartConnect = async (updateItemId?: string) => {
     setBusyAction('connect');
     setErrorMessage(null);
     setSuccessMessage(null);
-    setLiveConnectUrl(null);
+    setFallbackConnectUrl(null);
+    syncedInSessionRef.current.clear();
 
     try {
-      const tokenResp = await requestPluggyConnectToken();
+      const tokenResp = await requestPluggyConnectToken({
+        itemId: updateItemId,
+        clientUserId: profile?.uid,
+      });
+
       if (tokenResp.mode === 'pluggy_sandbox' && tokenResp.sandboxItemId) {
-        // Modo Sandbox: conecta e sincroniza o banco de demonstração automaticamente em 1 toque
         await executeSync(tokenResp.sandboxItemId);
         return;
       }
 
-      // Modo Produção Pluggy: abre widget oficial do Open Finance Brasil no navegador seguro
-      setLiveConnectUrl(tokenResp.connectUrl);
-      window.open(tokenResp.connectUrl, '_blank', 'noopener,noreferrer');
+      setFallbackConnectUrl(tokenResp.connectUrl);
+
+      const { PluggyConnect } = await import('pluggy-connect-sdk');
+
+      const handleCapturedItem = (
+        itemId: string | undefined,
+        connectorName?: string,
+      ) => {
+        if (!itemId || syncedInSessionRef.current.has(itemId)) return;
+        syncedInSessionRef.current.add(itemId);
+        void executeSync(itemId, {
+          institutionHint: connectorName,
+          forceRefresh: false,
+        });
+      };
+
+      const pluggyConnect = new PluggyConnect({
+        connectToken: tokenResp.connectToken,
+        includeSandbox: false,
+        allowFullscreen: true,
+        language: 'pt',
+        theme,
+        ...(updateItemId ? { updateItem: updateItemId } : {}),
+        onOpen: () => {
+          isWidgetOpenRef.current = true;
+          setBusyAction(null);
+        },
+        onSuccess: ({ item }) => {
+          handleCapturedItem(item?.id, item?.connector?.name);
+        },
+        onEvent: (eventPayload) => {
+          if (
+            eventPayload.event === 'ITEM_RESPONSE' &&
+            eventPayload.item?.id &&
+            eventPayload.item?.status === 'UPDATED'
+          ) {
+            handleCapturedItem(
+              eventPayload.item.id,
+              eventPayload.item.connector?.name,
+            );
+          }
+        },
+        onError: (err) => {
+          isWidgetOpenRef.current = false;
+          setBusyAction(null);
+          setShowManualFallback(true);
+          setErrorMessage(
+            err?.message
+              ? `Não foi possível conectar via Pluggy: ${err.message}`
+              : 'Não foi possível concluir a conexão com o banco.',
+          );
+        },
+        onClose: () => {
+          isWidgetOpenRef.current = false;
+          setBusyAction((prev) => (prev === 'connect' ? null : prev));
+        },
+      });
+
+      activeWidgetRef.current = pluggyConnect;
+      await pluggyConnect.init();
     } catch (err: unknown) {
+      isWidgetOpenRef.current = false;
+      setBusyAction(null);
+      setShowManualFallback(true);
       setErrorMessage(
         err instanceof Error
           ? err.message
           : 'Não foi possível iniciar a conexão Open Finance.',
       );
-    } finally {
-      setBusyAction(null);
     }
   };
 
@@ -246,7 +366,7 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
         <div className="flex flex-1 flex-col gap-4 overflow-y-auto px-4 py-4">
           <ProGate feature="open_finance_pluggy" mode="card">
             <div className="flex flex-col gap-4">
-              {/* Botão principal: Conectar Banco */}
+              {/* Botão principal: Conectar Banco (widget integrado com retorno automático) */}
               <button
                 type="button"
                 disabled={busyAction !== null}
@@ -266,53 +386,12 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
                 ) : (
                   <Plus className="h-4 w-4" aria-hidden="true" />
                 )}
-                <span>Conectar novo banco (Open Finance)</span>
+                <span>
+                  {busyAction === 'sync' && !connections.length
+                    ? 'Importando contas e lançamentos...'
+                    : 'Conectar novo banco (Open Finance)'}
+                </span>
               </button>
-
-              {/* Fluxo Produção: link + itemId após consentimento no Pluggy Connect */}
-              {liveConnectUrl && (
-                <div className="card-surface flex flex-col gap-2.5 rounded-2xl p-3.5">
-                  <p className="text-xs font-semibold text-ink">
-                    Finalize o consentimento no seu banco e cole o código da
-                    conexão (itemId):
-                  </p>
-                  <a
-                    href={liveConnectUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold underline"
-                    style={{ color: 'var(--color-brand)' }}
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Reabrir tela segura do Open Finance</span>
-                  </a>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={manualItemId}
-                      onChange={(e) => setManualItemId(e.target.value)}
-                      placeholder="Cole o itemId retornado"
-                      className="min-h-11 flex-1 rounded-xl border px-3 text-xs text-ink outline-none"
-                      style={{
-                        backgroundColor: 'var(--color-bg-app)',
-                        borderColor: 'var(--color-border-subtle)',
-                      }}
-                    />
-                    <button
-                      type="button"
-                      disabled={!manualItemId.trim() || busyAction !== null}
-                      onClick={() => void executeSync(manualItemId.trim())}
-                      className="min-h-11 rounded-xl px-3.5 text-xs font-bold disabled:opacity-45"
-                      style={{
-                        backgroundColor: 'var(--color-brand)',
-                        color: 'var(--color-text-on-brand)',
-                      }}
-                    >
-                      Sincronizar
-                    </button>
-                  </div>
-                </div>
-              )}
 
               {/* Feedback de Sucesso com Lottie */}
               {successMessage && (
@@ -354,9 +433,9 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
                       Nenhum banco conectado ainda
                     </p>
                     <p className="mt-1 text-[11px] text-muted">
-                      Toque em &ldquo;Conectar novo banco&rdquo; acima para
-                      puxar automaticamente suas contas, cheque especial e
-                      compras do cartão.
+                      Toque em &ldquo;Conectar novo banco&rdquo; acima. Assim
+                      que autorizar no seu banco, contas, cartões e extrato
+                      entram automaticamente aqui.
                     </p>
                   </div>
                 ) : (
@@ -402,7 +481,12 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
                         <button
                           type="button"
                           disabled={busyAction !== null}
-                          onClick={() => void executeSync(conn.itemId)}
+                          onClick={() =>
+                            void executeSync(conn.itemId, {
+                              institutionHint: conn.institutionName,
+                              forceRefresh: true,
+                            })
+                          }
                           className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border text-xs font-bold"
                           style={{
                             backgroundColor: 'var(--color-bg-app)',
@@ -425,6 +509,72 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
                       </div>
                     );
                   })
+                )}
+              </div>
+
+              {/* Opção discreta de fallback manual (colapsada por padrão) */}
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowManualFallback((prev) => !prev)}
+                  className="mx-auto flex items-center gap-1 text-[11px] font-medium text-muted transition-colors hover:text-ink"
+                >
+                  <span>Já possui um código de conexão (itemId)?</span>
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 transition-transform ${
+                      showManualFallback ? 'rotate-180' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                {showManualFallback && (
+                  <div className="card-surface mt-2.5 flex flex-col gap-2.5 rounded-2xl p-3.5">
+                    {fallbackConnectUrl && (
+                      <a
+                        href={fallbackConnectUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold underline"
+                        style={{ color: 'var(--color-brand)' }}
+                      >
+                        <ExternalLink
+                          className="h-3.5 w-3.5"
+                          aria-hidden="true"
+                        />
+                        <span>Abrir Pluggy Connect em nova aba</span>
+                      </a>
+                    )}
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={manualItemId}
+                        onChange={(e) => setManualItemId(e.target.value)}
+                        placeholder="Cole o itemId (opcional)"
+                        className="min-h-11 flex-1 rounded-xl border px-3 text-xs text-ink outline-none"
+                        style={{
+                          backgroundColor: 'var(--color-bg-app)',
+                          borderColor: 'var(--color-border-subtle)',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={!manualItemId.trim() || busyAction !== null}
+                        onClick={() =>
+                          void executeSync(manualItemId.trim(), {
+                            forceRefresh: true,
+                          })
+                        }
+                        className="min-h-11 rounded-xl px-3.5 text-xs font-bold disabled:opacity-45"
+                        style={{
+                          backgroundColor: 'var(--color-brand)',
+                          color: 'var(--color-text-on-brand)',
+                        }}
+                      >
+                        Sincronizar
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
             </div>

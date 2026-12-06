@@ -33,8 +33,10 @@ import {
   type UserProfile,
 } from '../core/userProfile';
 import { getSetting, setSetting } from '../database/repositories';
+import { doc, getDoc } from 'firebase/firestore';
 import {
   getFirebaseAuth,
+  getFirebaseDb,
   isFirebaseAuthConfigured,
   mapFirebaseErrorToPtBr,
 } from '../services/firebase';
@@ -172,19 +174,61 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           );
           const nameParts = splitFullName(fbUser.displayName);
 
+          // Se este dispositivo ainda não tem o perfil completo, tenta restaurar da nuvem (Firestore)
+          let cloudProfile: {
+            firstName?: string;
+            lastName?: string;
+            phone?: string;
+          } | null = null;
+          if (!saved?.profileCompleted) {
+            try {
+              const firestore = getFirebaseDb();
+              if (firestore) {
+                const snap = await getDoc(doc(firestore, 'users', fbUser.uid));
+                if (snap.exists()) {
+                  const data = snap.data() as {
+                    firstName?: string;
+                    lastName?: string;
+                    phone?: string;
+                  };
+                  if (data.firstName && data.lastName && data.phone) {
+                    cloudProfile = data;
+                  }
+                }
+              }
+            } catch {
+              // Sem rede ou Firestore indisponível: segue com estado local
+            }
+          }
+          if (cancelled) return;
+
           const merged: UserProfile = {
             uid: fbUser.uid,
-            firstName: saved?.firstName || nameParts.firstName,
-            lastName: saved?.lastName || nameParts.lastName,
-            phone: saved?.phone || formatBrazilianPhone(fbUser.phoneNumber ?? ''),
+            firstName:
+              saved?.firstName || cloudProfile?.firstName || nameParts.firstName,
+            lastName:
+              saved?.lastName || cloudProfile?.lastName || nameParts.lastName,
+            phone:
+              saved?.phone ||
+              cloudProfile?.phone ||
+              formatBrazilianPhone(fbUser.phoneNumber ?? ''),
             email: fbUser.email || saved?.email || '',
             photoUrl: fbUser.photoURL || saved?.photoUrl || null,
             provider: isGoogle ? 'google' : 'password',
             emailVerified: isGoogle ? true : fbUser.emailVerified,
             // Independente de entrar com Google ou e-mail, o cliente confirma seu nome/sobrenome/telefone
-            profileCompleted: saved?.profileCompleted ?? false,
+            profileCompleted:
+              saved?.profileCompleted ?? Boolean(cloudProfile),
             updatedAt: saved?.updatedAt ?? new Date().toISOString(),
           };
+
+          if (cloudProfile && !saved?.profileCompleted) {
+            await setSetting(
+              db,
+              uidProfileKey(fbUser.uid),
+              JSON.stringify(merged),
+            );
+          }
 
           setProfile(merged);
           setIsLoading(false);

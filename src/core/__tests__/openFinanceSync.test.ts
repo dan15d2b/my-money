@@ -133,11 +133,13 @@ describe('openFinanceSync.ts — Sincronização Pluggy + Auto-Categorização +
     const pix = res.newTransactions.find((t) => t.description.includes('PIX'));
 
     expect(padaria?.categoryId).toBe('cat_alimentacao');
+    expect(padaria?.type).toBe('expense');
     expect(padaria?.amountCents).toBe(3890);
     expect(posto?.categoryId).toBe('cat_transporte');
     expect(posto?.type).toBe('card_expense');
     expect(posto?.amountCents).toBe(24000);
     expect(pix?.categoryId).toBeNull();
+    expect(pix?.type).toBe('expense');
   });
 
   it('garante ZERO duplicatas quando a mesma sincronização Pluggy roda duas vezes', () => {
@@ -161,5 +163,53 @@ describe('openFinanceSync.ts — Sincronização Pluggy + Auto-Categorização +
     expect(second.skippedDuplicateCount).toBe(3);
     expect(second.accountsToUpsert[0].id).toBe(first.accountsToUpsert[0].id);
     expect(second.cardsToUpsert[0].id).toBe(first.cardsToUpsert[0].id);
+  });
+
+  it('reconcilia saldo real em re-sincronizações quando o saldo no banco muda e ignora pagamento de fatura no cartão', () => {
+    const first = mapPluggySyncToLocalEntities({
+      payload: samplePayload,
+      existingAccounts: [],
+      existingCards: [],
+      existingCategories: baseCategories,
+      existingTransactions: [],
+    });
+
+    const updatedPayload: PluggySyncResponse = {
+      ...samplePayload,
+      syncedAt: '2026-05-12T10:00:00.000Z',
+      accounts: samplePayload.accounts.map((a) =>
+        a.id === 'ext_acc_1' ? { ...a, balance: 1542.35 } : a,
+      ),
+      transactions: [
+        ...samplePayload.transactions,
+        {
+          id: 'ext_card_payment_credit',
+          accountId: 'ext_card_1',
+          description: 'Pagamento de Fatura Recebido',
+          amount: -240.0,
+          type: 'CREDIT',
+          date: '2026-05-11',
+          status: 'POSTED',
+        },
+      ],
+    };
+
+    const second = mapPluggySyncToLocalEntities({
+      payload: updatedPayload,
+      existingAccounts: first.accountsToUpsert,
+      existingCards: first.cardsToUpsert,
+      existingCategories: [...baseCategories, ...first.categoriesToUpsert],
+      existingTransactions: first.newTransactions,
+    });
+
+    // Pagamento de fatura no cartão NÃO deve virar compra falsa
+    expect(second.newTransactions).toHaveLength(0);
+
+    // Saldo real calculado após re-sync deve bater exatamente com R$ 1.542,35 (154235 centavos)
+    const snap = computeAccountBalanceSnapshot(
+      second.accountsToUpsert[0],
+      first.newTransactions,
+    );
+    expect(snap.realBalanceCents).toBe(154235);
   });
 });

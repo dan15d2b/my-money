@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Filter, Plus, Search, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Calendar, Filter, Plus, RefreshCw, Search, X } from 'lucide-react';
 import checkCalmData from '../../assets/lottie/checkCalm.json';
 import { LottieBadge } from '../../components/motion/LottieBadge';
 import { useDatabase } from '../../context/DatabaseContext';
@@ -13,12 +13,23 @@ import {
   getYearMonthFromIsoDate,
 } from '../../core/financeEngine';
 import {
+  fetchPluggySyncData,
+  mapPluggySyncToLocalEntities,
+  type OpenFinanceConnectionRecord,
+} from '../../core/openFinanceSync';
+import {
   deleteTransaction,
+  getSetting,
+  insertImportedTransactionsBatch,
   listAccounts,
   listCategories,
   listCreditCards,
   listTransactions,
+  setSetting,
   setTransactionPaid,
+  upsertAccount,
+  upsertCategory,
+  upsertCreditCard,
 } from '../../database/repositories';
 import type {
   Account,
@@ -49,11 +60,17 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
     year: currentYear,
     month: currentMonth,
   });
+  const [showAllMonths, setShowAllMonths] = useState(false);
+  const hasUserPickedMonthRef = useRef(false);
 
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [cards, setCards] = useState<CreditCard[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [bankConnections, setBankConnections] = useState<
+    OpenFinanceConnectionRecord[]
+  >([]);
+  const [isSyncingBank, setIsSyncingBank] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -73,18 +90,53 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
       listCreditCards(db),
       listCategories(db),
       listTransactions(db),
-    ]).then(([accs, crds, cats, txs]) => {
+      getSetting(db, 'open_finance_connections_v1'),
+    ]).then(([accs, crds, cats, txs, rawConns]) => {
       if (cancelled) return;
       setAccounts(accs);
       setCards(crds);
       setCategories(cats);
       setTransactions(txs);
+
+      if (rawConns) {
+        try {
+          const parsed = JSON.parse(rawConns) as OpenFinanceConnectionRecord[];
+          setBankConnections(Array.isArray(parsed) ? parsed : []);
+        } catch {
+          setBankConnections([]);
+        }
+      } else {
+        setBankConnections([]);
+      }
+
+      // Se o mês atual ainda não tem lançamentos mas existem movimentações em outro mês
+      // (ex: extrato importado ou data do sistema diferente), salta automaticamente para o mês mais recente com dados.
+      if (!hasUserPickedMonthRef.current && txs.length > 0) {
+        const curYM = formatYearMonth(currentYear, currentMonth);
+        const hasInCurrent = txs.some(
+          (tx) => getYearMonthFromIsoDate(getEffectiveTransactionDate(tx)) === curYM,
+        );
+        if (!hasInCurrent) {
+          let latestYm = '';
+          for (const tx of txs) {
+            const ym = getYearMonthFromIsoDate(getEffectiveTransactionDate(tx));
+            if (ym > latestYm) latestYm = ym;
+          }
+          const match = /^(\d{4})-(\d{2})$/.exec(latestYm);
+          if (match) {
+            setSelectedYM({
+              year: Number.parseInt(match[1], 10),
+              month: Number.parseInt(match[2], 10),
+            });
+          }
+        }
+      }
     });
 
     return () => {
       cancelled = true;
     };
-  }, [db, isReady, revision]);
+  }, [currentMonth, currentYear, db, isReady, revision]);
 
   const yearMonth = formatYearMonth(selectedYM.year, selectedYM.month);
   const isCurrentMonth =
@@ -108,8 +160,10 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
 
     return transactions
       .filter((tx) => {
-        const effDate = getEffectiveTransactionDate(tx);
-        if (getYearMonthFromIsoDate(effDate) !== yearMonth) return false;
+        if (!showAllMonths) {
+          const effDate = getEffectiveTransactionDate(tx);
+          if (getYearMonthFromIsoDate(effDate) !== yearMonth) return false;
+        }
 
         if (statusFilter === 'paid' && !tx.isPaid) return false;
         if (statusFilter === 'pending' && tx.isPaid) return false;
@@ -151,6 +205,7 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
       );
   }, [
     transactions,
+    showAllMonths,
     yearMonth,
     statusFilter,
     typeFilter,
@@ -217,26 +272,158 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
     notifyDataChanged();
   };
 
+  const handleRefreshBanks = async () => {
+    if (!isReady || bankConnections.length === 0 || isSyncingBank) return;
+    setIsSyncingBank(true);
+    let totalNew = 0;
+
+    try {
+      const updatedConnections: OpenFinanceConnectionRecord[] = [];
+      for (const conn of bankConnections) {
+        const payload = await fetchPluggySyncData(conn.itemId, {
+          forceRefresh: true,
+        });
+        const [accs, crds, cats, txs] = await Promise.all([
+          listAccounts(db),
+          listCreditCards(db),
+          listCategories(db),
+          listTransactions(db),
+        ]);
+        const mapped = mapPluggySyncToLocalEntities({
+          payload,
+          existingAccounts: accs,
+          existingCards: crds,
+          existingCategories: cats,
+          existingTransactions: txs,
+        });
+        for (const cat of mapped.categoriesToUpsert) {
+          await upsertCategory(db, cat);
+        }
+        for (const acc of mapped.accountsToUpsert) {
+          await upsertAccount(db, acc);
+        }
+        for (const card of mapped.cardsToUpsert) {
+          await upsertCreditCard(db, card);
+        }
+        if (mapped.newTransactions.length > 0) {
+          await insertImportedTransactionsBatch(db, mapped.newTransactions);
+          totalNew += mapped.newTransactions.length;
+        }
+        updatedConnections.push({
+          ...conn,
+          institutionName:
+            payload.institutionName &&
+            payload.institutionName !== 'Open Finance Brasil'
+              ? payload.institutionName
+              : conn.institutionName,
+          lastSyncedAt: payload.syncedAt,
+          accountsCount: mapped.accountsToUpsert.length,
+          cardsCount: mapped.cardsToUpsert.length,
+        });
+      }
+
+      await setSetting(
+        db,
+        'open_finance_connections_v1',
+        JSON.stringify(updatedConnections),
+      );
+      setBankConnections(updatedConnections);
+      notifyDataChanged();
+
+      const msg =
+        totalNew > 0
+          ? `Extrato atualizado! ${totalNew} novo(s) lançamento(s) importado(s).`
+          : 'Saldo e extrato já estão atualizados com seu banco.';
+      setPaidToast(msg);
+      window.setTimeout(() => {
+        setPaidToast((current) => (current === msg ? null : current));
+      }, 3200);
+    } catch {
+      const errMsg = 'Não foi possível atualizar o banco agora. Tente novamente.';
+      setPaidToast(errMsg);
+      window.setTimeout(() => {
+        setPaidToast((current) => (current === errMsg ? null : current));
+      }, 3200);
+    } finally {
+      setIsSyncingBank(false);
+    }
+  };
+
   return (
     <section
       aria-label="Extrato e Lançamentos"
       className="flex flex-col gap-3.5 px-4 pt-4 pb-6"
     >
-      {/* Seletor de Mês */}
-      <MonthSelector
-        year={selectedYM.year}
-        month={selectedYM.month}
-        isCurrentMonth={isCurrentMonth}
-        onPrevMonth={() =>
-          setSelectedYM((p) => addMonthsToYearMonth(p.year, p.month, -1))
-        }
-        onNextMonth={() =>
-          setSelectedYM((p) => addMonthsToYearMonth(p.year, p.month, 1))
-        }
-        onResetToToday={() =>
-          setSelectedYM({ year: currentYear, month: currentMonth })
-        }
-      />
+      {/* Seletor de Mês + Atalhos (Todos os meses / Atualizar Banco) */}
+      <div className="flex flex-col gap-2">
+        {!showAllMonths && (
+          <MonthSelector
+            year={selectedYM.year}
+            month={selectedYM.month}
+            isCurrentMonth={isCurrentMonth}
+            onPrevMonth={() => {
+              hasUserPickedMonthRef.current = true;
+              setSelectedYM((p) => addMonthsToYearMonth(p.year, p.month, -1));
+            }}
+            onNextMonth={() => {
+              hasUserPickedMonthRef.current = true;
+              setSelectedYM((p) => addMonthsToYearMonth(p.year, p.month, 1));
+            }}
+            onResetToToday={() => {
+              hasUserPickedMonthRef.current = true;
+              setSelectedYM({ year: currentYear, month: currentMonth });
+            }}
+          />
+        )}
+
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setShowAllMonths((v) => !v)}
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold transition-colors active:scale-95"
+            style={{
+              backgroundColor: showAllMonths
+                ? 'var(--color-brand-soft)'
+                : 'var(--color-bg-surface)',
+              borderColor: showAllMonths
+                ? 'var(--color-brand)'
+                : 'var(--color-border-subtle)',
+              color: showAllMonths
+                ? 'var(--color-brand)'
+                : 'var(--color-text-secondary)',
+            }}
+          >
+            <Calendar className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>
+              {showAllMonths
+                ? `Todos os meses (${transactions.length})`
+                : 'Ver todos os meses'}
+            </span>
+          </button>
+
+          {bankConnections.length > 0 && (
+            <button
+              type="button"
+              disabled={isSyncingBank}
+              onClick={() => void handleRefreshBanks()}
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold transition-colors active:scale-95 disabled:opacity-50"
+              style={{
+                backgroundColor: 'var(--color-bg-surface)',
+                borderColor: 'var(--color-brand)',
+                color: 'var(--color-brand)',
+              }}
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isSyncingBank ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>
+                {isSyncingBank ? 'Atualizando banco...' : 'Atualizar banco'}
+              </span>
+            </button>
+          )}
+        </div>
+      </div>
 
       {/* Toast Lottie ao dar baixa */}
       {paidToast && (
@@ -518,6 +705,20 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
           </p>
 
           <div className="mt-4 flex w-full flex-col gap-2">
+            {!showAllMonths && transactions.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowAllMonths(true)}
+                className="flex min-h-11 w-full items-center justify-center rounded-full border text-xs font-semibold"
+                style={{
+                  backgroundColor: 'var(--color-bg-app)',
+                  borderColor: 'var(--color-brand)',
+                  color: 'var(--color-brand)',
+                }}
+              >
+                Ver todos os {transactions.length} lançamentos
+              </button>
+            )}
             {hasAnyFilter && (
               <button
                 type="button"

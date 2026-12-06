@@ -19,7 +19,9 @@ interface DatabaseContextValue {
   isReady: boolean;
   error: string | null;
   revision: number;
+  localRevision: number;
   notifyDataChanged: () => void;
+  notifyRemoteDataApplied: () => void;
 }
 
 const DatabaseContext = createContext<DatabaseContextValue | null>(null);
@@ -29,6 +31,7 @@ export function DatabaseProvider({ children }: { children: ReactNode }) {
   const [isReady, setIsReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
+  const [localRevision, setLocalRevision] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -56,6 +59,11 @@ export function DatabaseProvider({ children }: { children: ReactNode }) {
 
   const notifyDataChanged = useCallback(() => {
     setRevision((prev) => prev + 1);
+    setLocalRevision((prev) => prev + 1);
+  }, []);
+
+  const notifyRemoteDataApplied = useCallback(() => {
+    setRevision((prev) => prev + 1);
   }, []);
 
   return (
@@ -66,7 +74,9 @@ export function DatabaseProvider({ children }: { children: ReactNode }) {
         isReady,
         error,
         revision,
+        localRevision,
         notifyDataChanged,
+        notifyRemoteDataApplied,
       }}
     >
       {children}

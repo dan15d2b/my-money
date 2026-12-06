@@ -1,4 +1,9 @@
 {
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json",
+    "location": "southamerica-east1"
+  },
   "hosting": {
     "site": "what-money-b3e41",
     "public": "dist",

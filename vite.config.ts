@@ -9,6 +9,7 @@ export default defineConfig({
     strictPort: true,
   },
   build: {
+    chunkSizeWarningLimit: 600,
     rollupOptions: {
       output: {
         manualChunks(id) {

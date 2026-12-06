@@ -1,5 +1,6 @@
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
 import { getAuth, type Auth } from 'firebase/auth';
+import { getFirestore, type Firestore } from 'firebase/firestore';
 
 interface FirebaseEnvConfig {
   apiKey: string;
@@ -32,21 +33,39 @@ function readFirebaseConfig(): FirebaseEnvConfig | null {
 
 let cachedApp: FirebaseApp | null = null;
 let cachedAuth: Auth | null = null;
+let cachedFirestore: Firestore | null = null;
 
 export function isFirebaseAuthConfigured(): boolean {
   return readFirebaseConfig() !== null;
 }
 
+function getOrCreateFirebaseApp(): FirebaseApp | null {
+  if (cachedApp) return cachedApp;
+  const cfg = readFirebaseConfig();
+  if (!cfg) return null;
+  cachedApp = getApps()[0] ?? initializeApp(cfg);
+  return cachedApp;
+}
+
 export function getFirebaseAuth(): Auth | null {
   if (cachedAuth) return cachedAuth;
 
-  const cfg = readFirebaseConfig();
-  if (!cfg) return null;
+  const app = getOrCreateFirebaseApp();
+  if (!app) return null;
 
-  cachedApp = getApps()[0] ?? initializeApp(cfg);
-  cachedAuth = getAuth(cachedApp);
+  cachedAuth = getAuth(app);
   cachedAuth.languageCode = 'pt-BR';
   return cachedAuth;
+}
+
+export function getFirebaseDb(): Firestore | null {
+  if (cachedFirestore) return cachedFirestore;
+
+  const app = getOrCreateFirebaseApp();
+  if (!app) return null;
+
+  cachedFirestore = getFirestore(app);
+  return cachedFirestore;
 }
 
 export function mapFirebaseErrorToPtBr(err: unknown): string {
