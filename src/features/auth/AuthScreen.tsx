@@ -224,7 +224,7 @@ export function AuthScreen() {
       style={{ backgroundColor: 'var(--color-bg-outer)' }}
     >
       <div
-        className="flex min-h-dvh w-full max-w-[430px] flex-col justify-between overflow-y-auto px-6 py-8 sm:min-h-[820px] sm:rounded-[32px] sm:border"
+        className="flex min-h-dvh w-full max-w-[430px] flex-col justify-between overflow-y-auto px-6 pt-[max(2rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))] sm:min-h-[820px] sm:rounded-[32px] sm:border"
         style={{
           backgroundColor: 'var(--color-bg-app)',
           borderColor: 'var(--color-border-strong)',
