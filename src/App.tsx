@@ -9,6 +9,7 @@ import { SecurityProvider, useSecurity } from './context/SecurityContext';
 import { MobileShell } from './components/layout/MobileShell';
 import { TabTransition } from './components/motion/TabTransition';
 import { DashboardTab } from './features/dashboard/DashboardTab';
+import type { PlanningSubTab } from './features/planning/PlanningTab';
 import { LockScreen } from './features/settings/LockScreen';
 import type { TabId } from './types/navigation';
 
@@ -82,6 +83,10 @@ function AppShell() {
   const [activeTab, setActiveTab] = useState<TabId>('inicio');
   const [cardsSection, setCardsSection] = useState<'cards' | 'accounts'>('cards');
   const [cardsSectionNonce, setCardsSectionNonce] = useState(0);
+  const [planningSubTab, setPlanningSubTab] =
+    useState<PlanningSubTab>('fixed_bills');
+  const [planningNonce, setPlanningNonce] = useState(0);
+  const [aiExpandNonce, setAiExpandNonce] = useState(0);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isOpenFinanceOpen, setIsOpenFinanceOpen] = useState(false);
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
@@ -123,6 +128,17 @@ function AppShell() {
     setActiveTab('cartoes');
   };
 
+  const handleOpenFixedBills = () => {
+    setPlanningSubTab('fixed_bills');
+    setPlanningNonce((n) => n + 1);
+    setActiveTab('planejar');
+  };
+
+  const handleOpenAiAgent = () => {
+    setActiveTab('planejar');
+    setAiExpandNonce((n) => n + 1);
+  };
+
   const renderActiveTab = () => {
     switch (activeTab) {
       case 'inicio':
@@ -130,6 +146,7 @@ function AppShell() {
           <DashboardTab
             onNavigate={handleNavigate}
             onOpenAccounts={handleOpenAccounts}
+            onOpenFixedBills={handleOpenFixedBills}
           />
         );
       case 'extrato':
@@ -151,7 +168,11 @@ function AppShell() {
       case 'planejar':
         return (
           <Suspense fallback={<TabFallback />}>
-            <PlanningTab />
+            <PlanningTab
+              initialSubTab={planningSubTab}
+              subTabNonce={planningNonce}
+              aiExpandNonce={aiExpandNonce}
+            />
           </Suspense>
         );
       case 'novo':
@@ -159,6 +180,7 @@ function AppShell() {
           <DashboardTab
             onNavigate={handleNavigate}
             onOpenAccounts={handleOpenAccounts}
+            onOpenFixedBills={handleOpenFixedBills}
           />
         );
     }
@@ -177,6 +199,7 @@ function AppShell() {
           onSelectTab={handleNavigate}
           onOpenQuickAdd={() => setIsQuickAddOpen(true)}
           onOpenSettings={() => setIsSettingsOpen(true)}
+          onOpenAiAgent={handleOpenAiAgent}
         >
           <TabTransition tabKey={activeTab}>
             {renderActiveTab()}

@@ -11,6 +11,7 @@ import {
   Landmark,
   Plus,
   Receipt,
+  ReceiptText,
   RefreshCw,
   SlidersHorizontal,
   Target,
@@ -61,6 +62,7 @@ import { PendingAlertCard } from './PendingAlertCard';
 interface DashboardTabProps {
   onNavigate: (tab: TabId) => void;
   onOpenAccounts: () => void;
+  onOpenFixedBills?: () => void;
 }
 
 const KEY_WIDGET_PREFS = 'dashboard_widgets_v1';
@@ -103,6 +105,7 @@ function parseWidgetPrefs(raw: string | null): DashboardWidgetPrefs {
 export function DashboardTab({
   onNavigate,
   onOpenAccounts,
+  onOpenFixedBills,
 }: DashboardTabProps) {
   const { db, isReady, revision, notifyDataChanged } = useDatabase();
   const { isHidden, togglePrivacy } = usePrivacy();
@@ -416,8 +419,19 @@ export function DashboardTab({
                   className="mt-0.5 text-xs font-semibold text-ink"
                 />
               </div>
-              <div>
-                <p className="text-[11px] text-muted">Fixas pend.</p>
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenFixedBills
+                    ? onOpenFixedBills()
+                    : onNavigate('planejar')
+                }
+                className="text-center transition-opacity hover:opacity-80"
+                title="Abrir Contas Fixas"
+              >
+                <p className="text-[11px] text-muted underline decoration-dotted underline-offset-2">
+                  Fixas pend.
+                </p>
                 <CountUp
                   cents={-summary.fixedPendingCents}
                   isBlurred={isHidden}
@@ -429,7 +443,7 @@ export function DashboardTab({
                         : 'var(--color-text-secondary)',
                   }}
                 />
-              </div>
+              </button>
               <div className="text-right">
                 <p className="text-[11px] text-muted">Fatura aberta</p>
                 <CountUp
@@ -507,13 +521,21 @@ export function DashboardTab({
         {/* Acesso rápido (estilo Sicoob) */}
         <div>
           <h2 className="mb-2.5 text-sm font-bold text-ink">Acesso rápido</h2>
-          <div className="grid grid-cols-4 gap-2.5">
+          <div className="grid grid-cols-5 gap-2 sm:gap-2.5">
             {(
               [
                 {
                   label: 'Lançar',
                   Icon: Plus,
                   onClick: () => onNavigate('novo'),
+                },
+                {
+                  label: 'Contas Fixas',
+                  Icon: ReceiptText,
+                  onClick: () =>
+                    onOpenFixedBills
+                      ? onOpenFixedBills()
+                      : onNavigate('planejar'),
                 },
                 {
                   label: 'Contas',
@@ -539,11 +561,13 @@ export function DashboardTab({
                 className="flex flex-col items-center gap-1.5 transition-transform active:scale-95"
               >
                 <span
-                  className="card-surface flex h-14 w-14 items-center justify-center rounded-2xl text-ink"
+                  className="card-surface flex h-13 w-13 items-center justify-center rounded-2xl text-ink sm:h-14 sm:w-14"
                 >
                   <Icon className="h-5 w-5" strokeWidth={1.9} aria-hidden="true" />
                 </span>
-                <span className="text-[11px] font-medium text-ink">{label}</span>
+                <span className="text-center text-[10px] font-medium leading-tight text-ink sm:text-[11px]">
+                  {label}
+                </span>
               </button>
             ))}
           </div>

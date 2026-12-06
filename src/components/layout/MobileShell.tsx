@@ -7,6 +7,7 @@ import {
   ListOrdered,
   Plus,
   Settings,
+  Sparkles,
   Target,
   type LucideIcon,
 } from 'lucide-react';
@@ -22,6 +23,7 @@ interface MobileShellProps {
   onSelectTab: (tab: TabId) => void;
   onOpenQuickAdd: () => void;
   onOpenSettings: () => void;
+  onOpenAiAgent?: () => void;
   children: ReactNode;
 }
 
@@ -47,6 +49,7 @@ export function MobileShell({
   onSelectTab,
   onOpenQuickAdd,
   onOpenSettings,
+  onOpenAiAgent,
   children,
 }: MobileShellProps) {
   const { profile } = useAuth();
@@ -147,6 +150,29 @@ export function MobileShell({
                 </button>
               );
             })}
+
+            {onOpenAiAgent && (
+              <button
+                type="button"
+                onClick={onOpenAiAgent}
+                aria-label="Abrir Agente IA do Sistema"
+                className="mt-1 flex min-h-11 flex-col items-center justify-center gap-1 rounded-2xl border px-2 py-2 transition-colors active:scale-95 lg:flex-row lg:justify-start lg:gap-3 lg:px-3.5"
+                style={{
+                  backgroundColor: 'var(--color-brand-soft)',
+                  borderColor: 'var(--color-brand)',
+                  color: 'var(--color-brand)',
+                }}
+              >
+                <Sparkles
+                  className="h-5 w-5 shrink-0"
+                  strokeWidth={2.1}
+                  aria-hidden="true"
+                />
+                <span className="text-[10px] font-bold leading-none lg:text-xs">
+                  Agente IA
+                </span>
+              </button>
+            )}
           </nav>
         </div>
 
@@ -254,6 +280,31 @@ export function MobileShell({
             )}
 
             <div className="flex shrink-0 items-center gap-2">
+              {onOpenAiAgent && (
+                <button
+                  type="button"
+                  onClick={onOpenAiAgent}
+                  aria-label="Abrir Agente IA do Sistema"
+                  title="Agente IA do Sistema"
+                  className="flex h-10 items-center justify-center gap-1.5 rounded-full px-3 text-xs font-bold transition-transform active:scale-95"
+                  style={
+                    isHome
+                      ? {
+                          backgroundColor: 'rgba(255, 255, 255, 0.2)',
+                          color: 'var(--color-hero-text)',
+                        }
+                      : {
+                          backgroundColor: 'var(--color-brand-soft)',
+                          color: 'var(--color-brand)',
+                          border: '1px solid var(--color-brand)',
+                        }
+                  }
+                >
+                  <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="hidden xs:inline sm:inline">IA</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={togglePrivacy}
