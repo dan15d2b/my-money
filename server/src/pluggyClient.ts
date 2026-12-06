@@ -5,7 +5,10 @@ export interface PluggyAccountPayload {
   subtype: string;
   balance: number; // em reais (será convertido em centavos no cliente)
   bankData?: {
+    closingBalance?: number;
+    automaticallyInvestedBalance?: number;
     overdraftLimit?: number;
+    overdraftUsedLimit?: number;
     overdraftRateMonthly?: number;
   };
   creditData?: {
@@ -398,16 +401,28 @@ export async function syncPluggyItem(
   type RawPluggyAccount = {
     id: string;
     name: string;
+    marketingName?: string | null;
     type: 'BANK' | 'CREDIT';
     subtype: string;
-    balance: number;
-    bankData?: { overdraftLimit?: number };
+    balance: number | null;
+    bankData?: {
+      closingBalance?: number | null;
+      automaticallyInvestedBalance?: number | null;
+      overdraftContractedLimit?: number | null;
+      overdraftLimit?: number | null;
+      overdraftUsedLimit?: number | null;
+    } | null;
     creditData?: {
-      creditLimit?: number;
-      availableCreditLimit?: number;
-      balanceCloseDate?: string;
-      balanceDueDate?: string;
-    };
+      creditLimit?: number | null;
+      availableCreditLimit?: number | null;
+      balanceCloseDate?: string | null;
+      balanceDueDate?: string | null;
+    } | null;
+  };
+
+  const toOptionalFiniteNumber = (val: unknown): number | undefined => {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    return undefined;
   };
 
   const fetchRawAccounts = async (): Promise<RawPluggyAccount[]> => {
@@ -430,30 +445,49 @@ export async function syncPluggyItem(
     rawAccounts = await fetchRawAccounts();
   }
 
-  const accounts: PluggyAccountPayload[] = rawAccounts.map((a) => ({
-    id: a.id,
-    name: a.name,
-    type: a.type,
-    subtype: a.subtype,
-    balance: Number(a.balance ?? 0),
-    bankData: a.bankData
-      ? { overdraftLimit: Number(a.bankData.overdraftLimit ?? 0) }
-      : undefined,
-    creditData: a.creditData
-      ? {
-          creditLimit:
-            a.creditData.creditLimit !== undefined
-              ? Number(a.creditData.creditLimit)
-              : undefined,
-          availableCreditLimit:
-            a.creditData.availableCreditLimit !== undefined
-              ? Number(a.creditData.availableCreditLimit)
-              : undefined,
-          balanceCloseDate: a.creditData.balanceCloseDate,
-          balanceDueDate: a.creditData.balanceDueDate,
-        }
-      : undefined,
-  }));
+  const accounts: PluggyAccountPayload[] = rawAccounts.map((a) => {
+    const overdraftContracted = toOptionalFiniteNumber(
+      a.bankData?.overdraftContractedLimit,
+    );
+    const overdraftLegacy = toOptionalFiniteNumber(a.bankData?.overdraftLimit);
+    const overdraftLimit = overdraftContracted ?? overdraftLegacy;
+    const closingBalance = toOptionalFiniteNumber(a.bankData?.closingBalance);
+    const autoInvested = toOptionalFiniteNumber(
+      a.bankData?.automaticallyInvestedBalance,
+    );
+    const overdraftUsed = toOptionalFiniteNumber(
+      a.bankData?.overdraftUsedLimit,
+    );
+
+    const creditLimit = toOptionalFiniteNumber(a.creditData?.creditLimit);
+    const availableCreditLimit = toOptionalFiniteNumber(
+      a.creditData?.availableCreditLimit,
+    );
+
+    return {
+      id: a.id,
+      name: (a.marketingName?.trim() || a.name?.trim() || 'Conta Open Finance'),
+      type: a.type,
+      subtype: a.subtype,
+      balance: toOptionalFiniteNumber(a.balance) ?? closingBalance ?? 0,
+      bankData: a.bankData
+        ? {
+            closingBalance,
+            automaticallyInvestedBalance: autoInvested,
+            overdraftLimit,
+            overdraftUsedLimit: overdraftUsed,
+          }
+        : undefined,
+      creditData: a.creditData
+        ? {
+            creditLimit,
+            availableCreditLimit,
+            balanceCloseDate: a.creditData.balanceCloseDate ?? undefined,
+            balanceDueDate: a.creditData.balanceDueDate ?? undefined,
+          }
+        : undefined,
+    };
+  });
 
   // Busca todas as páginas de transações de todas as contas EM PARALELO (muito mais rápido)
   const txPerAccount = await Promise.all(

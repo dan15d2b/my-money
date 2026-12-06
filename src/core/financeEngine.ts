@@ -90,7 +90,13 @@ export function computeAccountBalanceSnapshot(
     if (!tx.isPaid) continue;
 
     const effectiveDate = getEffectiveTransactionDate(tx);
-    if (upToDate && effectiveDate > upToDate) continue;
+    if (
+      upToDate &&
+      effectiveDate > upToDate &&
+      !(tx.externalProvider === 'pluggy' && tx.isPaid)
+    ) {
+      continue;
+    }
 
     if (tx.type === 'income') {
       balanceCents = addCents(balanceCents, tx.amountCents);

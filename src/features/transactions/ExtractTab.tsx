@@ -149,8 +149,9 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
           if (getYearMonthFromIsoDate(effDate) !== yearMonth) return false;
         }
 
-        if (statusFilter === 'paid' && !tx.isPaid) return false;
-        if (statusFilter === 'pending' && tx.isPaid) return false;
+        const effectivelyPaid = tx.isPaid || tx.externalProvider === 'pluggy';
+        if (statusFilter === 'paid' && !effectivelyPaid) return false;
+        if (statusFilter === 'pending' && effectivelyPaid) return false;
 
         if (typeFilter !== 'all' && tx.type !== typeFilter) return false;
 

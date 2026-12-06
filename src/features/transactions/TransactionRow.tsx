@@ -46,8 +46,12 @@ export function TransactionRow({
   const monthIdx = Number.parseInt(monthStr ?? '1', 10) - 1;
   const monthAbbr = MONTH_UPPER_PT[monthIdx] ?? '';
 
-  const isOverdue = !transaction.isPaid && effectiveDate < todayIso;
-  const isDueToday = !transaction.isPaid && effectiveDate === todayIso;
+  // Lançamentos vindos do banco (Open Finance) já aconteceram: nunca são "contas a pagar".
+  const isFromBank = transaction.externalProvider === 'pluggy';
+  const isOverdue =
+    !isFromBank && !transaction.isPaid && effectiveDate < todayIso;
+  const isDueToday =
+    !isFromBank && !transaction.isPaid && effectiveDate === todayIso;
 
   const isIncome = transaction.type === 'income';
   const amountColor = isIncome
@@ -58,13 +62,15 @@ export function TransactionRow({
 
   const signPrefix = isIncome ? '+' : '-';
 
-  const statusNote = !transaction.isPaid
-    ? isOverdue
-      ? 'Vencida'
-      : isDueToday
-        ? 'Vence hoje'
-        : 'Pendente'
-    : null;
+  const statusNote = isFromBank
+    ? null
+    : !transaction.isPaid
+      ? isOverdue
+        ? 'Vencida'
+        : isDueToday
+          ? 'Vence hoje'
+          : 'Pendente'
+      : null;
 
   const installmentLabel =
     transaction.installmentTotal && transaction.installmentTotal > 1
@@ -105,6 +111,7 @@ export function TransactionRow({
             <p className="mt-0.5 truncate text-xs text-muted">
               {categoryName} · {sourceName}
               {installmentLabel ? ` · ${installmentLabel}` : ''}
+              {isFromBank ? ' · Banco' : ''}
             </p>
             {statusNote && (
               <span
@@ -140,6 +147,7 @@ export function TransactionRow({
         <div className="mt-3 flex items-center justify-between gap-2 pl-14">
           <button
             type="button"
+            hidden={isFromBank}
             onClick={() => onTogglePaid(transaction)}
             className="flex min-h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition-transform active:scale-95"
             style={

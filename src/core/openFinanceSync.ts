@@ -2,6 +2,7 @@ import type { DatabaseAdapter } from '../database/adapter';
 import {
   getSetting,
   insertImportedTransactionsBatch,
+  insertTransactionsBatch,
   listAccounts,
   listCategories,
   listCreditCards,
@@ -36,7 +37,10 @@ export interface PluggyAccountPayload {
   subtype: string;
   balance: number;
   bankData?: {
+    closingBalance?: number;
+    automaticallyInvestedBalance?: number;
     overdraftLimit?: number;
+    overdraftUsedLimit?: number;
     overdraftRateMonthly?: number;
   };
   creditData?: {
@@ -80,6 +84,7 @@ export interface OpenFinanceConnectionRecord {
   institutionName: string;
   mode: 'pluggy_live' | 'pluggy_sandbox';
   lastSyncedAt: string;
+  bankUpdatedAt?: string;
   accountsCount: number;
   cardsCount: number;
 }
@@ -89,6 +94,7 @@ export interface MappedOpenFinanceSyncResult {
   accountsToUpsert: Account[];
   cardsToUpsert: CreditCard[];
   newTransactions: Transaction[];
+  repairedTransactions: Transaction[];
   cardTransactionsToUpdatePaid: Array<{ id: string; isPaid: boolean }>;
   bankCardLimits: Record<string, SyncedBankCardLimit>;
   skippedDuplicateCount: number;
@@ -161,10 +167,10 @@ export function mapPluggySyncToLocalEntities(params: {
     }
   }
 
-  const existingTxExtIds = new Set<string>();
+  const existingTxByExtId = new Map<string, Transaction>();
   for (const tx of existingTransactions) {
     if (tx.externalProvider === 'pluggy' && tx.externalId) {
-      existingTxExtIds.add(tx.externalId);
+      existingTxByExtId.set(tx.externalId, tx);
     }
   }
 
@@ -225,21 +231,46 @@ export function mapPluggySyncToLocalEntities(params: {
       existing?.id ?? `card_pluggy_${sanitizeIdPart(cardPayload.id)}`;
     localCardIdByPluggyId.set(cardPayload.id, localId);
 
-    const creditLimitCents = Math.max(
-      0,
-      reaisToCents(cardPayload.creditData?.creditLimit ?? 0),
-    );
+    const rawCreditLimit = cardPayload.creditData?.creditLimit;
+    const rawAvailableLimit = cardPayload.creditData?.availableCreditLimit;
+    const hasCreditLimitFromBank =
+      typeof rawCreditLimit === 'number' &&
+      Number.isFinite(rawCreditLimit) &&
+      rawCreditLimit > 0;
     const hasAvailableFromBank =
-      cardPayload.creditData?.availableCreditLimit !== undefined &&
-      cardPayload.creditData?.availableCreditLimit !== null;
+      typeof rawAvailableLimit === 'number' &&
+      Number.isFinite(rawAvailableLimit) &&
+      rawAvailableLimit >= 0;
+
     const rawBalanceCents = Math.max(0, reaisToCents(cardPayload.balance));
 
-    const availableLimitCents = hasAvailableFromBank
-      ? Math.max(0, reaisToCents(cardPayload.creditData!.availableCreditLimit!))
-      : Math.max(0, creditLimitCents - rawBalanceCents);
-    const usedLimitCents = hasAvailableFromBank
-      ? Math.max(0, creditLimitCents - availableLimitCents)
-      : rawBalanceCents;
+    let creditLimitCents: number;
+    let availableLimitCents: number;
+    let usedLimitCents: number;
+
+    if (hasCreditLimitFromBank && hasAvailableFromBank) {
+      const bankTotal = reaisToCents(rawCreditLimit);
+      const bankAvail = reaisToCents(rawAvailableLimit);
+      // Em alguns bancos Open Finance (ex.: Nubank limite ajustado), available + balance pode refletir o total real
+      creditLimitCents = Math.max(bankTotal, addCents(bankAvail, rawBalanceCents));
+      availableLimitCents = Math.min(creditLimitCents, bankAvail);
+      usedLimitCents = Math.max(0, creditLimitCents - availableLimitCents);
+    } else if (hasCreditLimitFromBank) {
+      creditLimitCents = reaisToCents(rawCreditLimit);
+      usedLimitCents = rawBalanceCents;
+      availableLimitCents = Math.max(0, creditLimitCents - usedLimitCents);
+    } else if (hasAvailableFromBank) {
+      availableLimitCents = reaisToCents(rawAvailableLimit);
+      usedLimitCents = rawBalanceCents;
+      creditLimitCents = Math.max(
+        addCents(availableLimitCents, usedLimitCents),
+        existing?.creditLimitCents ?? 0,
+      );
+    } else {
+      creditLimitCents = existing?.creditLimitCents ?? 0;
+      usedLimitCents = rawBalanceCents;
+      availableLimitCents = Math.max(0, creditLimitCents - usedLimitCents);
+    }
 
     bankCardLimits[localId] = {
       cardId: localId,
@@ -270,36 +301,15 @@ export function mapPluggySyncToLocalEntities(params: {
     };
   });
 
-  // Deduplica e auto-categoriza transações
+  // Deduplica, repara tipos divergentes de importações antigas e auto-categoriza transações
   const newTransactions: Transaction[] = [];
+  const repairedTransactions: Transaction[] = [];
+  const repairedById = new Map<string, Transaction>();
   let skippedDuplicateCount = 0;
   const seenInThisBatch = new Set<string>();
 
-  // Calcula o impacto líquido de TODAS as transações pagas (existentes + novas)
-  // em cada conta sincronizada para que o saldo real exibido bata com o centavo exato do banco.
-  const totalPaidDeltaByAccount = new Map<string, number>();
-  for (const tx of existingTransactions) {
-    if (!tx.accountId || !tx.isPaid) continue;
-    if (!bankReportedBalanceCentsByAccountId.has(tx.accountId)) continue;
-    const prevDelta = totalPaidDeltaByAccount.get(tx.accountId) ?? 0;
-    if (tx.type === 'income') {
-      totalPaidDeltaByAccount.set(
-        tx.accountId,
-        addCents(prevDelta, tx.amountCents),
-      );
-    } else if (tx.type === 'expense') {
-      totalPaidDeltaByAccount.set(
-        tx.accountId,
-        subtractCents(prevDelta, tx.amountCents),
-      );
-    }
-  }
-
   for (const txPayload of payload.transactions) {
-    if (
-      existingTxExtIds.has(txPayload.id) ||
-      seenInThisBatch.has(txPayload.id)
-    ) {
+    if (seenInThisBatch.has(txPayload.id)) {
       skippedDuplicateCount += 1;
       continue;
     }
@@ -327,6 +337,36 @@ export function mapPluggySyncToLocalEntities(params: {
         : txPayload.type === 'DEBIT'
           ? false
           : txPayload.amount > 0);
+    const resolvedType: Transaction['type'] = isCard
+      ? 'card_expense'
+      : isIncome
+        ? 'income'
+        : 'expense';
+
+    const existingTx = existingTxByExtId.get(txPayload.id);
+    if (existingTx) {
+      // Se uma sincronização antiga gravou tipo/valor/status errado, corrige automaticamente
+      const nextIsPaid = isCard ? existingTx.isPaid : true;
+      if (
+        existingTx.type !== resolvedType ||
+        existingTx.amountCents !== amountCents ||
+        (!isCard && existingTx.isPaid !== nextIsPaid)
+      ) {
+        const repaired: Transaction = {
+          ...existingTx,
+          type: resolvedType,
+          amountCents,
+          isPaid: nextIsPaid,
+          lastSyncedAt: syncedAt,
+        };
+        repairedTransactions.push(repaired);
+        repairedById.set(repaired.id, repaired);
+      } else {
+        skippedDuplicateCount += 1;
+      }
+      continue;
+    }
+
     const direction: 'income' | 'expense' = isIncome ? 'income' : 'expense';
 
     const match = inferCategoryFromMerchant(
@@ -359,21 +399,12 @@ export function mapPluggySyncToLocalEntities(params: {
       : undefined;
 
     const txDate = extractIsoDate(txPayload.date);
-    const isPaid = !isCard && txPayload.status !== 'PENDING';
-
-    if (localAccountId && isPaid) {
-      const prevDelta = totalPaidDeltaByAccount.get(localAccountId) ?? 0;
-      totalPaidDeltaByAccount.set(
-        localAccountId,
-        isIncome
-          ? addCents(prevDelta, amountCents)
-          : subtractCents(prevDelta, amountCents),
-      );
-    }
+    // Movimentação bancária vinda do banco (Pix, boleto, débito, TED) já aconteceu: sempre efetivada.
+    const isPaid = !isCard;
 
     newTransactions.push({
       id: `tx_pluggy_${sanitizeIdPart(txPayload.id)}`,
-      type: isCard ? 'card_expense' : isIncome ? 'income' : 'expense',
+      type: resolvedType,
       amountCents,
       description: txPayload.description.trim() || 'Lançamento Open Finance',
       date: txDate,
@@ -393,6 +424,36 @@ export function mapPluggySyncToLocalEntities(params: {
       lastSyncedAt: syncedAt,
       createdAt: syncedAt,
     });
+  }
+
+  // Calcula o impacto líquido de TODAS as transações pagas (existentes reparadas + novas, incluindo transferências)
+  // exatamente como computeAccountBalanceSnapshot faz, para que o saldo exibido bata no centavo com o banco!
+  const totalPaidDeltaByAccount = new Map<string, number>();
+  const allAccountEffectiveTxs: Transaction[] = [
+    ...existingTransactions.map((tx) => repairedById.get(tx.id) ?? tx),
+    ...newTransactions,
+  ];
+  for (const tx of allAccountEffectiveTxs) {
+    if (!tx.accountId || !tx.isPaid) continue;
+    if (tx.type === 'card_expense') continue;
+    if (!bankReportedBalanceCentsByAccountId.has(tx.accountId)) continue;
+    const prevDelta = totalPaidDeltaByAccount.get(tx.accountId) ?? 0;
+    if (tx.type === 'income') {
+      totalPaidDeltaByAccount.set(
+        tx.accountId,
+        addCents(prevDelta, tx.amountCents),
+      );
+    } else if (tx.type === 'expense') {
+      totalPaidDeltaByAccount.set(
+        tx.accountId,
+        subtractCents(prevDelta, tx.amountCents),
+      );
+    } else if (tx.type === 'transfer') {
+      totalPaidDeltaByAccount.set(
+        tx.accountId,
+        addCents(prevDelta, tx.amountCents),
+      );
+    }
   }
 
   // Reconcilia status de pagamento (isPaid) de compras do cartão conforme o limite realmente usado no banco.
@@ -457,6 +518,7 @@ export function mapPluggySyncToLocalEntities(params: {
     accountsToUpsert,
     cardsToUpsert,
     newTransactions,
+    repairedTransactions,
     cardTransactionsToUpdatePaid,
     bankCardLimits,
     skippedDuplicateCount,
@@ -590,6 +652,9 @@ export async function syncPluggyItemIntoDatabase(
   if (mapped.newTransactions.length > 0) {
     await insertImportedTransactionsBatch(db, mapped.newTransactions);
   }
+  if (mapped.repairedTransactions.length > 0) {
+    await insertTransactionsBatch(db, mapped.repairedTransactions);
+  }
   for (const upd of mapped.cardTransactionsToUpdatePaid) {
     await setTransactionPaid(db, upd.id, upd.isPaid);
   }
@@ -619,6 +684,7 @@ export async function syncPluggyItemIntoDatabase(
     institutionName: resolvedInstitutionName,
     mode: payload.mode,
     lastSyncedAt: payload.syncedAt,
+    bankUpdatedAt: payload.lastUpdatedAt,
     accountsCount: mapped.accountsToUpsert.length,
     cardsCount: mapped.cardsToUpsert.length,
   };
