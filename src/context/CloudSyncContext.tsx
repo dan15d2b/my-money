@@ -9,6 +9,10 @@ import {
 } from 'react';
 import { getBackendBaseUrl } from '../core/aiProviders';
 import {
+  readOpenFinanceConnections,
+  syncPluggyItemIntoDatabase,
+} from '../core/openFinanceSync';
+import {
   createEmptySyncTracker,
   getOrCreateSyncDeviceId,
   initializeAndSubscribeCloudSync,
@@ -31,7 +35,13 @@ interface CloudSyncContextValue {
 const CloudSyncContext = createContext<CloudSyncContextValue | null>(null);
 
 export function CloudSyncProvider({ children }: { children: ReactNode }) {
-  const { db, isReady, localRevision, notifyRemoteDataApplied } = useDatabase();
+  const {
+    db,
+    isReady,
+    localRevision,
+    notifyDataChanged,
+    notifyRemoteDataApplied,
+  } = useDatabase();
   const { profile, isAuthenticated, isFirebaseConfigured } = useAuth();
 
   const [status, setStatus] = useState<CloudSyncStatus>('idle');
@@ -42,6 +52,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
   const trackerRef = useRef<SyncTrackerState>(createEmptySyncTracker());
   const isInitializedRef = useRef(false);
   const pushTimerRef = useRef<number | null>(null);
+  const autoBankRefreshRanForUidRef = useRef<string | null>(null);
 
   // Aquece silenciosamente o backend Open Finance (Render) ao abrir o app
   useEffect(() => {
@@ -102,6 +113,38 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
         }
         unsubscribe = unsub;
         isInitializedRef.current = true;
+
+        // Auto-atualização silenciosa do Open Finance (se última sync passou de 15 min):
+        // puxa compras novas no cartão, boletos pagos, Pix e saldo atualizado sem o usuário precisar clicar.
+        if (autoBankRefreshRanForUidRef.current !== profile.uid) {
+          autoBankRefreshRanForUidRef.current = profile.uid;
+          void (async () => {
+            try {
+              const conns = await readOpenFinanceConnections(db);
+              const STALE_MS = 15 * 60 * 1000;
+              const nowMs = Date.now();
+              let refreshedAny = false;
+
+              for (const conn of conns) {
+                const lastMs = Date.parse(conn.lastSyncedAt || '');
+                if (!Number.isNaN(lastMs) && nowMs - lastMs < STALE_MS) {
+                  continue;
+                }
+                await syncPluggyItemIntoDatabase(db, conn.itemId, {
+                  institutionHint: conn.institutionName,
+                  forceRefresh: true,
+                });
+                refreshedAny = true;
+              }
+
+              if (refreshedAny && !cancelled) {
+                notifyDataChanged();
+              }
+            } catch {
+              // Atualização automática em segundo plano é silenciosa
+            }
+          })();
+        }
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -133,6 +176,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
     isAuthenticated,
     isFirebaseConfigured,
     isReady,
+    notifyDataChanged,
     notifyRemoteDataApplied,
     profile?.uid,
   ]);

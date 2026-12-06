@@ -13,23 +13,17 @@ import {
   getYearMonthFromIsoDate,
 } from '../../core/financeEngine';
 import {
-  fetchPluggySyncData,
-  mapPluggySyncToLocalEntities,
+  readOpenFinanceConnections,
+  syncPluggyItemIntoDatabase,
   type OpenFinanceConnectionRecord,
 } from '../../core/openFinanceSync';
 import {
   deleteTransaction,
-  getSetting,
-  insertImportedTransactionsBatch,
   listAccounts,
   listCategories,
   listCreditCards,
   listTransactions,
-  setSetting,
   setTransactionPaid,
-  upsertAccount,
-  upsertCategory,
-  upsertCreditCard,
 } from '../../database/repositories';
 import type {
   Account,
@@ -90,24 +84,14 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
       listCreditCards(db),
       listCategories(db),
       listTransactions(db),
-      getSetting(db, 'open_finance_connections_v1'),
-    ]).then(([accs, crds, cats, txs, rawConns]) => {
+      readOpenFinanceConnections(db),
+    ]).then(([accs, crds, cats, txs, conns]) => {
       if (cancelled) return;
       setAccounts(accs);
       setCards(crds);
       setCategories(cats);
       setTransactions(txs);
-
-      if (rawConns) {
-        try {
-          const parsed = JSON.parse(rawConns) as OpenFinanceConnectionRecord[];
-          setBankConnections(Array.isArray(parsed) ? parsed : []);
-        } catch {
-          setBankConnections([]);
-        }
-      } else {
-        setBankConnections([]);
-      }
+      setBankConnections(conns);
 
       // Se o mês atual ainda não tem lançamentos mas existem movimentações em outro mês
       // (ex: extrato importado ou data do sistema diferente), salta automaticamente para o mês mais recente com dados.
@@ -278,56 +262,17 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
     let totalNew = 0;
 
     try {
-      const updatedConnections: OpenFinanceConnectionRecord[] = [];
+      let latestConnections = bankConnections;
       for (const conn of bankConnections) {
-        const payload = await fetchPluggySyncData(conn.itemId, {
+        const res = await syncPluggyItemIntoDatabase(db, conn.itemId, {
+          institutionHint: conn.institutionName,
           forceRefresh: true,
         });
-        const [accs, crds, cats, txs] = await Promise.all([
-          listAccounts(db),
-          listCreditCards(db),
-          listCategories(db),
-          listTransactions(db),
-        ]);
-        const mapped = mapPluggySyncToLocalEntities({
-          payload,
-          existingAccounts: accs,
-          existingCards: crds,
-          existingCategories: cats,
-          existingTransactions: txs,
-        });
-        for (const cat of mapped.categoriesToUpsert) {
-          await upsertCategory(db, cat);
-        }
-        for (const acc of mapped.accountsToUpsert) {
-          await upsertAccount(db, acc);
-        }
-        for (const card of mapped.cardsToUpsert) {
-          await upsertCreditCard(db, card);
-        }
-        if (mapped.newTransactions.length > 0) {
-          await insertImportedTransactionsBatch(db, mapped.newTransactions);
-          totalNew += mapped.newTransactions.length;
-        }
-        updatedConnections.push({
-          ...conn,
-          institutionName:
-            payload.institutionName &&
-            payload.institutionName !== 'Open Finance Brasil'
-              ? payload.institutionName
-              : conn.institutionName,
-          lastSyncedAt: payload.syncedAt,
-          accountsCount: mapped.accountsToUpsert.length,
-          cardsCount: mapped.cardsToUpsert.length,
-        });
+        totalNew += res.mapped.newTransactions.length;
+        latestConnections = res.allConnections;
       }
 
-      await setSetting(
-        db,
-        'open_finance_connections_v1',
-        JSON.stringify(updatedConnections),
-      );
-      setBankConnections(updatedConnections);
+      setBankConnections(latestConnections);
       notifyDataChanged();
 
       const msg =

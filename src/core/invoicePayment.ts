@@ -13,15 +13,64 @@ export interface CardLimitSnapshot {
   usagePercent: number; // 0..100+
 }
 
+export interface SyncedBankCardLimit {
+  cardId: string;
+  creditLimitCents: number;
+  usedLimitCents: number;
+  availableLimitCents: number;
+  syncedAt: string;
+}
+
 /**
  * Calcula o limite realmente comprometido do cartão (fatura atual + parcelas futuras em aberto)
  * para nunca iludir o usuário quanto ao limite disponível.
+ * Quando o cartão vem do Open Finance e possui snapshot oficial do banco, usa o limite
+ * disponível real reportado pelo banco (evitando inflar com faturas antigas já pagas).
  */
 export function computeCardLimitSnapshot(
   card: CreditCard,
   transactions: readonly Transaction[],
+  syncedLimit?: SyncedBankCardLimit | null,
 ): CardLimitSnapshot {
   assertIntegerCents(card.creditLimitCents, 'creditLimitCents');
+
+  if (syncedLimit && card.externalProvider === 'pluggy') {
+    const manualAfterSyncCents = transactions
+      .filter(
+        (tx) =>
+          tx.type === 'card_expense' &&
+          tx.cardId === card.id &&
+          !tx.isPaid &&
+          tx.externalProvider !== 'pluggy' &&
+          tx.createdAt > syncedLimit.syncedAt,
+      )
+      .reduce((sum, tx) => addCents(sum, tx.amountCents), 0);
+
+    const effectiveLimitCents =
+      card.creditLimitCents > 0
+        ? card.creditLimitCents
+        : syncedLimit.creditLimitCents;
+    const usedLimitCents = Math.max(
+      0,
+      addCents(syncedLimit.usedLimitCents, manualAfterSyncCents),
+    );
+    const availableLimitCents = Math.max(
+      0,
+      syncedLimit.availableLimitCents - manualAfterSyncCents,
+    );
+    const usagePercent =
+      effectiveLimitCents > 0
+        ? Math.round((usedLimitCents * 100) / effectiveLimitCents)
+        : 0;
+
+    return {
+      cardId: card.id,
+      creditLimitCents: effectiveLimitCents,
+      usedLimitCents,
+      availableLimitCents,
+      usagePercent,
+    };
+  }
 
   let usedLimitCents = 0;
   for (const tx of transactions) {

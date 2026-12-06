@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Category } from '../../types/finance';
 import { computeAccountBalanceSnapshot } from '../financeEngine';
+import { computeCardLimitSnapshot } from '../invoicePayment';
 import {
   mapPluggySyncToLocalEntities,
   type PluggySyncResponse,
@@ -211,5 +212,46 @@ describe('openFinanceSync.ts — Sincronização Pluggy + Auto-Categorização +
       first.newTransactions,
     );
     expect(snap.realBalanceCents).toBe(154235);
+  });
+
+  it('libera 100% do limite do cartão e marca compras antigas como pagas quando o banco reporta fatura quitada', () => {
+    const paidCardPayload: PluggySyncResponse = {
+      ...samplePayload,
+      accounts: samplePayload.accounts.map((a) =>
+        a.id === 'ext_card_1'
+          ? {
+              ...a,
+              balance: 0,
+              creditData: {
+                creditLimit: 9500.0,
+                availableCreditLimit: 9500.0,
+                balanceCloseDate: '2026-05-05',
+                balanceDueDate: '2026-05-12',
+              },
+            }
+          : a,
+      ),
+    };
+
+    const res = mapPluggySyncToLocalEntities({
+      payload: paidCardPayload,
+      existingAccounts: [],
+      existingCards: [],
+      existingCategories: baseCategories,
+      existingTransactions: [],
+    });
+
+    const card = res.cardsToUpsert[0];
+    const cardTx = res.newTransactions.find((t) => t.cardId === card.id);
+    expect(cardTx?.isPaid).toBe(true);
+
+    const limitSnap = computeCardLimitSnapshot(
+      card,
+      res.newTransactions,
+      res.bankCardLimits[card.id],
+    );
+    expect(limitSnap.usedLimitCents).toBe(0);
+    expect(limitSnap.availableLimitCents).toBe(950000);
+    expect(limitSnap.usagePercent).toBe(0);
   });
 });

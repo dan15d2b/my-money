@@ -18,7 +18,11 @@ import {
   getEffectiveTransactionDate,
   getYearMonthFromIsoDate,
 } from '../../core/financeEngine';
-import { computeCardLimitSnapshot } from '../../core/invoicePayment';
+import {
+  computeCardLimitSnapshot,
+  type SyncedBankCardLimit,
+} from '../../core/invoicePayment';
+import { readBankCardLimitsMap } from '../../core/openFinanceSync';
 import {
   listAccounts,
   listCategories,
@@ -82,6 +86,9 @@ export function CardsTab({
   const [cards, setCards] = useState<CreditCard[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [bankCardLimits, setBankCardLimits] = useState<
+    Record<string, SyncedBankCardLimit>
+  >({});
 
   const [selectedCardId, setSelectedCardId] = useState<string>('');
   const [selectedYM, setSelectedYM] = useState({
@@ -102,12 +109,14 @@ export function CardsTab({
       listCreditCards(db),
       listCategories(db),
       listTransactions(db),
-    ]).then(([accs, crds, cats, txs]) => {
+      readBankCardLimitsMap(db),
+    ]).then(([accs, crds, cats, txs, cardLimits]) => {
       if (cancelled) return;
       setAccounts(accs);
       setCards(crds);
       setCategories(cats);
       setTransactions(txs);
+      setBankCardLimits(cardLimits);
 
       if (crds.length > 0) {
         setSelectedCardId((prev) =>
@@ -140,9 +149,13 @@ export function CardsTab({
   const limitSnapshot = useMemo(
     () =>
       selectedCard
-        ? computeCardLimitSnapshot(selectedCard, transactions)
+        ? computeCardLimitSnapshot(
+            selectedCard,
+            transactions,
+            bankCardLimits[selectedCard.id] ?? null,
+          )
         : null,
-    [selectedCard, transactions],
+    [selectedCard, transactions, bankCardLimits],
   );
 
   const invoiceSummary = useMemo(

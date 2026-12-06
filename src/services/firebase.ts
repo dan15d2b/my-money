@@ -11,21 +11,12 @@ interface FirebaseEnvConfig {
 
 function readFirebaseConfig(): FirebaseEnvConfig | null {
   const apiKey = import.meta.env.VITE_FIREBASE_API_KEY?.trim() ?? '';
-  let authDomain = import.meta.env.VITE_FIREBASE_AUTH_DOMAIN?.trim() ?? '';
+  const authDomain = import.meta.env.VITE_FIREBASE_AUTH_DOMAIN?.trim() ?? '';
   const projectId = import.meta.env.VITE_FIREBASE_PROJECT_ID?.trim() ?? '';
   const appId = import.meta.env.VITE_FIREBASE_APP_ID?.trim() ?? '';
 
   if (!apiKey || !authDomain || !projectId || !appId) {
     return null;
-  }
-
-  // No Firebase Hosting (.web.app / .firebaseapp.com), usa o próprio domínio (same-origin)
-  // para evitar bloqueio de cookies terceiros / ITP no Safari e PWA do iPhone.
-  if (typeof window !== 'undefined') {
-    const host = window.location.hostname;
-    if (host === `${projectId}.web.app` || host === `${projectId}.firebaseapp.com`) {
-      authDomain = host;
-    }
   }
 
   return { apiKey, authDomain, projectId, appId };

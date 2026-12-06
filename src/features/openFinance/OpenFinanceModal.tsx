@@ -18,25 +18,14 @@ import { useAuth } from '../../context/AuthContext';
 import { useDatabase } from '../../context/DatabaseContext';
 import { useTheme } from '../../context/ThemeContext';
 import {
-  fetchPluggySyncData,
-  mapPluggySyncToLocalEntities,
+  OPEN_FINANCE_CONNECTIONS_KEY,
   requestPluggyConnectToken,
+  syncPluggyItemIntoDatabase,
   type OpenFinanceConnectionRecord,
 } from '../../core/openFinanceSync';
-import {
-  getSetting,
-  insertImportedTransactionsBatch,
-  listAccounts,
-  listCategories,
-  listCreditCards,
-  listTransactions,
-  setSetting,
-  upsertAccount,
-  upsertCategory,
-  upsertCreditCard,
-} from '../../database/repositories';
+import { getSetting, setSetting } from '../../database/repositories';
 
-const CONNECTIONS_SETTING_KEY = 'open_finance_connections_v1';
+const CONNECTIONS_SETTING_KEY = OPEN_FINANCE_CONNECTIONS_KEY;
 
 interface OpenFinanceModalProps {
   isOpen: boolean;
@@ -142,61 +131,14 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
       setSuccessMessage(null);
 
       try {
-        const payload = await fetchPluggySyncData(cleanId, {
-          forceRefresh: options?.forceRefresh,
-        });
-        const [accounts, cards, categories, transactions] = await Promise.all([
-          listAccounts(db),
-          listCreditCards(db),
-          listCategories(db),
-          listTransactions(db),
-        ]);
+        const { record, mapped, allConnections } =
+          await syncPluggyItemIntoDatabase(db, cleanId, {
+            institutionHint: options?.institutionHint,
+            forceRefresh: options?.forceRefresh,
+          });
 
-        const mapped = mapPluggySyncToLocalEntities({
-          payload,
-          existingAccounts: accounts,
-          existingCards: cards,
-          existingCategories: categories,
-          existingTransactions: transactions,
-        });
-
-        for (const cat of mapped.categoriesToUpsert) {
-          await upsertCategory(db, cat);
-        }
-        for (const acc of mapped.accountsToUpsert) {
-          await upsertAccount(db, acc);
-        }
-        for (const card of mapped.cardsToUpsert) {
-          await upsertCreditCard(db, card);
-        }
-        if (mapped.newTransactions.length > 0) {
-          await insertImportedTransactionsBatch(db, mapped.newTransactions);
-        }
-
-        const resolvedInstitutionName =
-          payload.institutionName &&
-          payload.institutionName !== 'Open Finance Brasil'
-            ? payload.institutionName
-            : options?.institutionHint?.trim() ||
-              payload.institutionName ||
-              'Open Finance Brasil';
-
-        const updatedRecord: OpenFinanceConnectionRecord = {
-          itemId: payload.itemId,
-          institutionName: resolvedInstitutionName,
-          mode: payload.mode,
-          lastSyncedAt: payload.syncedAt,
-          accountsCount: mapped.accountsToUpsert.length,
-          cardsCount: mapped.cardsToUpsert.length,
-        };
-
-        const nextConnections = [
-          updatedRecord,
-          ...connectionsRef.current.filter(
-            (c) => c.itemId !== updatedRecord.itemId,
-          ),
-        ];
-        await persistConnections(nextConnections);
+        connectionsRef.current = allConnections;
+        setConnections(allConnections);
         notifyDataChanged();
 
         setManualItemId('');
@@ -204,7 +146,7 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
         setFallbackConnectUrl(null);
 
         setSuccessMessage(
-          `${resolvedInstitutionName} sincronizado! ${mapped.accountsToUpsert.length} conta(s), ${mapped.cardsToUpsert.length} cartão(ões) e ${mapped.newTransactions.length} novo(s) lançamento(s)` +
+          `${record.institutionName} sincronizado! ${mapped.accountsToUpsert.length} conta(s), ${mapped.cardsToUpsert.length} cartão(ões) e ${mapped.newTransactions.length} novo(s) lançamento(s)` +
             (mapped.skippedDuplicateCount > 0
               ? ` (${mapped.skippedDuplicateCount} duplicados ignorados).`
               : '.'),
@@ -220,7 +162,7 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
         setSyncingItemId(null);
       }
     },
-    [db, isReady, notifyDataChanged, persistConnections],
+    [db, isReady, notifyDataChanged],
   );
 
   if (!isOpen) return null;

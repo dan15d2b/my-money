@@ -1,3 +1,17 @@
+import type { DatabaseAdapter } from '../database/adapter';
+import {
+  getSetting,
+  insertImportedTransactionsBatch,
+  listAccounts,
+  listCategories,
+  listCreditCards,
+  listTransactions,
+  setSetting,
+  setTransactionPaid,
+  upsertAccount,
+  upsertCategory,
+  upsertCreditCard,
+} from '../database/repositories';
 import type {
   Account,
   Category,
@@ -10,6 +24,10 @@ import {
   inferCategoryFromMerchant,
 } from './autoCategorizer';
 import { addCents, subtractCents } from './currency';
+import type { SyncedBankCardLimit } from './invoicePayment';
+
+export const OPEN_FINANCE_CONNECTIONS_KEY = 'open_finance_connections_v1';
+export const OPEN_FINANCE_CARD_LIMITS_KEY = 'open_finance_card_limits_v1';
 
 export interface PluggyAccountPayload {
   id: string;
@@ -23,6 +41,7 @@ export interface PluggyAccountPayload {
   };
   creditData?: {
     creditLimit?: number;
+    availableCreditLimit?: number;
     balanceCloseDate?: string;
     balanceDueDate?: string;
   };
@@ -70,6 +89,8 @@ export interface MappedOpenFinanceSyncResult {
   accountsToUpsert: Account[];
   cardsToUpsert: CreditCard[];
   newTransactions: Transaction[];
+  cardTransactionsToUpdatePaid: Array<{ id: string; isPaid: boolean }>;
+  bankCardLimits: Record<string, SyncedBankCardLimit>;
   skippedDuplicateCount: number;
 }
 
@@ -197,19 +218,41 @@ export function mapPluggySyncToLocalEntities(params: {
   const defaultCheckingAccountId =
     Array.from(accountsMap.values())[0]?.id ?? existingAccounts[0]?.id ?? null;
 
+  const bankCardLimits: Record<string, SyncedBankCardLimit> = {};
   const cardsToUpsert: CreditCard[] = cardPayloads.map((cardPayload) => {
     const existing = existingCardByExtId.get(cardPayload.id);
     const localId =
       existing?.id ?? `card_pluggy_${sanitizeIdPart(cardPayload.id)}`;
     localCardIdByPluggyId.set(cardPayload.id, localId);
 
+    const creditLimitCents = Math.max(
+      0,
+      reaisToCents(cardPayload.creditData?.creditLimit ?? 0),
+    );
+    const hasAvailableFromBank =
+      cardPayload.creditData?.availableCreditLimit !== undefined &&
+      cardPayload.creditData?.availableCreditLimit !== null;
+    const rawBalanceCents = Math.max(0, reaisToCents(cardPayload.balance));
+
+    const availableLimitCents = hasAvailableFromBank
+      ? Math.max(0, reaisToCents(cardPayload.creditData!.availableCreditLimit!))
+      : Math.max(0, creditLimitCents - rawBalanceCents);
+    const usedLimitCents = hasAvailableFromBank
+      ? Math.max(0, creditLimitCents - availableLimitCents)
+      : rawBalanceCents;
+
+    bankCardLimits[localId] = {
+      cardId: localId,
+      creditLimitCents,
+      usedLimitCents,
+      availableLimitCents,
+      syncedAt,
+    };
+
     return {
       id: localId,
       name: cardPayload.name.trim() || 'Cartão Open Finance',
-      creditLimitCents: Math.max(
-        0,
-        reaisToCents(cardPayload.creditData?.creditLimit ?? 0),
-      ),
+      creditLimitCents,
       closingDay: extractDayOfMonth(
         cardPayload.creditData?.balanceCloseDate,
         existing?.closingDay ?? 5,
@@ -352,6 +395,49 @@ export function mapPluggySyncToLocalEntities(params: {
     });
   }
 
+  // Reconcilia status de pagamento (isPaid) de compras do cartão conforme o limite realmente usado no banco.
+  // Se a fatura já foi paga (usedLimitCents === 0), todas as compras anteriores ficam marcadas como pagas
+  // para nunca estourar o limite artificialmente com meses antigos!
+  const cardTransactionsToUpdatePaid: Array<{ id: string; isPaid: boolean }> = [];
+  const newTxById = new Map(newTransactions.map((t) => [t.id, t]));
+
+  for (const [cardId, limitInfo] of Object.entries(bankCardLimits)) {
+    const cardTxs = [
+      ...existingTransactions.filter(
+        (t) =>
+          t.type === 'card_expense' &&
+          t.cardId === cardId &&
+          t.externalProvider === 'pluggy',
+      ),
+      ...newTransactions.filter(
+        (t) => t.type === 'card_expense' && t.cardId === cardId,
+      ),
+    ].sort((a, b) => {
+      const dateCmp = b.date.localeCompare(a.date);
+      return dateCmp !== 0 ? dateCmp : b.id.localeCompare(a.id);
+    });
+
+    let remainingOpenCents = limitInfo.usedLimitCents;
+    for (const tx of cardTxs) {
+      let shouldBePaid: boolean;
+      if (remainingOpenCents <= 0) {
+        shouldBePaid = true;
+      } else if (tx.amountCents <= remainingOpenCents + 100) {
+        shouldBePaid = false;
+        remainingOpenCents = Math.max(0, remainingOpenCents - tx.amountCents);
+      } else {
+        shouldBePaid = true;
+      }
+
+      const pendingNew = newTxById.get(tx.id);
+      if (pendingNew) {
+        pendingNew.isPaid = shouldBePaid;
+      } else if (tx.isPaid !== shouldBePaid) {
+        cardTransactionsToUpdatePaid.push({ id: tx.id, isPaid: shouldBePaid });
+      }
+    }
+  }
+
   // Reconcilia initialBalanceCents em TODA sincronização (inicial ou atualização)
   // para refletir o saldo real exato informado pelo banco.
   const accountsToUpsert: Account[] = Array.from(accountsMap.values()).map(
@@ -371,6 +457,8 @@ export function mapPluggySyncToLocalEntities(params: {
     accountsToUpsert,
     cardsToUpsert,
     newTransactions,
+    cardTransactionsToUpdatePaid,
+    bankCardLimits,
     skippedDuplicateCount,
   };
 }
@@ -431,4 +519,125 @@ export async function fetchPluggySyncData(
     throw new Error(data.error || 'Erro ao sincronizar dados bancários.');
   }
   return data;
+}
+
+export async function readBankCardLimitsMap(
+  db: DatabaseAdapter,
+): Promise<Record<string, SyncedBankCardLimit>> {
+  const raw = await getSetting(db, OPEN_FINANCE_CARD_LIMITS_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as Record<string, SyncedBankCardLimit>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function readOpenFinanceConnections(
+  db: DatabaseAdapter,
+): Promise<OpenFinanceConnectionRecord[]> {
+  const raw = await getSetting(db, OPEN_FINANCE_CONNECTIONS_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as OpenFinanceConnectionRecord[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function syncPluggyItemIntoDatabase(
+  db: DatabaseAdapter,
+  itemId: string,
+  options?: { institutionHint?: string; forceRefresh?: boolean },
+): Promise<{
+  record: OpenFinanceConnectionRecord;
+  mapped: MappedOpenFinanceSyncResult;
+  allConnections: OpenFinanceConnectionRecord[];
+}> {
+  const payload = await fetchPluggySyncData(itemId, {
+    forceRefresh: options?.forceRefresh,
+  });
+
+  const [accounts, cards, categories, transactions, existingLimits, existingConns] =
+    await Promise.all([
+      listAccounts(db, { includeArchived: true }),
+      listCreditCards(db),
+      listCategories(db),
+      listTransactions(db),
+      readBankCardLimitsMap(db),
+      readOpenFinanceConnections(db),
+    ]);
+
+  const mapped = mapPluggySyncToLocalEntities({
+    payload,
+    existingAccounts: accounts,
+    existingCards: cards,
+    existingCategories: categories,
+    existingTransactions: transactions,
+  });
+
+  for (const cat of mapped.categoriesToUpsert) {
+    await upsertCategory(db, cat);
+  }
+  for (const acc of mapped.accountsToUpsert) {
+    await upsertAccount(db, acc);
+  }
+  for (const card of mapped.cardsToUpsert) {
+    await upsertCreditCard(db, card);
+  }
+  if (mapped.newTransactions.length > 0) {
+    await insertImportedTransactionsBatch(db, mapped.newTransactions);
+  }
+  for (const upd of mapped.cardTransactionsToUpdatePaid) {
+    await setTransactionPaid(db, upd.id, upd.isPaid);
+  }
+
+  if (Object.keys(mapped.bankCardLimits).length > 0) {
+    const mergedLimits = {
+      ...existingLimits,
+      ...mapped.bankCardLimits,
+    };
+    await setSetting(
+      db,
+      OPEN_FINANCE_CARD_LIMITS_KEY,
+      JSON.stringify(mergedLimits),
+    );
+  }
+
+  const resolvedInstitutionName =
+    payload.institutionName &&
+    payload.institutionName !== 'Open Finance Brasil'
+      ? payload.institutionName
+      : options?.institutionHint?.trim() ||
+        payload.institutionName ||
+        'Open Finance Brasil';
+
+  const record: OpenFinanceConnectionRecord = {
+    itemId: payload.itemId,
+    institutionName: resolvedInstitutionName,
+    mode: payload.mode,
+    lastSyncedAt: payload.syncedAt,
+    accountsCount: mapped.accountsToUpsert.length,
+    cardsCount: mapped.cardsToUpsert.length,
+  };
+
+  const allConnections = [
+    record,
+    ...existingConns.filter((c) => c.itemId !== record.itemId),
+  ];
+
+  await setSetting(
+    db,
+    OPEN_FINANCE_CONNECTIONS_KEY,
+    JSON.stringify(allConnections),
+  );
+  await setSetting(
+    db,
+    'pluggy_sync_status',
+    allConnections.length > 0 ? 'connected' : 'not_connected',
+  );
+
+  return { record, mapped, allConnections };
 }

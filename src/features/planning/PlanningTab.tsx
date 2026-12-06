@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CheckSquare, FileUp, Target } from 'lucide-react';
+import { Calendar, FileUp, Target } from 'lucide-react';
 import { useDatabase } from '../../context/DatabaseContext';
 import {
   addMonthsToYearMonth,
@@ -23,8 +23,8 @@ import type {
 import { MonthSelector } from '../dashboard/MonthSelector';
 import { StatementImporterSection } from '../importer/StatementImporterSection';
 import { AiAdvisorSection } from './AiAdvisorSection';
+import { BillsCalendarSection } from './BillsCalendarSection';
 import { BudgetSection } from './BudgetSection';
-import { FixedExpensesChecklist } from './FixedExpensesChecklist';
 import { GoalsSection } from './GoalsSection';
 
 type PlanningSubTab = 'fixed_budget' | 'goals' | 'import';
@@ -95,7 +95,7 @@ export function PlanningTab() {
         >
           {(
             [
-              { id: 'fixed_budget', label: 'Fixas', Icon: CheckSquare },
+              { id: 'fixed_budget', label: 'Calendário', Icon: Calendar },
               { id: 'goals', label: 'Metas', Icon: Target },
               { id: 'import', label: 'Importar', Icon: FileUp },
             ] as const
@@ -142,7 +142,9 @@ export function PlanningTab() {
               }
             />
 
-            <FixedExpensesChecklist
+            <BillsCalendarSection
+              accounts={accounts}
+              categories={categories}
               transactions={transactions}
               yearMonth={yearMonth}
               todayIso={todayIso}

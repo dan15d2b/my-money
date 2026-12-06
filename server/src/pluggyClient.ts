@@ -10,6 +10,7 @@ export interface PluggyAccountPayload {
   };
   creditData?: {
     creditLimit?: number;
+    availableCreditLimit?: number;
     balanceCloseDate?: string;
     balanceDueDate?: string;
   };
@@ -403,6 +404,7 @@ export async function syncPluggyItem(
     bankData?: { overdraftLimit?: number };
     creditData?: {
       creditLimit?: number;
+      availableCreditLimit?: number;
       balanceCloseDate?: string;
       balanceDueDate?: string;
     };
@@ -437,7 +439,20 @@ export async function syncPluggyItem(
     bankData: a.bankData
       ? { overdraftLimit: Number(a.bankData.overdraftLimit ?? 0) }
       : undefined,
-    creditData: a.creditData,
+    creditData: a.creditData
+      ? {
+          creditLimit:
+            a.creditData.creditLimit !== undefined
+              ? Number(a.creditData.creditLimit)
+              : undefined,
+          availableCreditLimit:
+            a.creditData.availableCreditLimit !== undefined
+              ? Number(a.creditData.availableCreditLimit)
+              : undefined,
+          balanceCloseDate: a.creditData.balanceCloseDate,
+          balanceDueDate: a.creditData.balanceDueDate,
+        }
+      : undefined,
   }));
 
   // Busca todas as páginas de transações de todas as contas EM PARALELO (muito mais rápido)

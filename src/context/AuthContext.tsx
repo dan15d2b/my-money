@@ -320,14 +320,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     // 1. Android / iOS nativo (Capacitor): usa seletor nativo de contas do Google
-    // (evita bloqueio e tela branca do WebView).
+    // com skipNativeAuth + useCredentialManager: false para evitar conflito de nonce
+    // ao autenticar o Firebase JS SDK (Auth + Firestore) via signInWithCredential.
     if (Capacitor.isNativePlatform()) {
       try {
-        const result = await FirebaseAuthentication.signInWithGoogle();
+        let result;
+        try {
+          result = await FirebaseAuthentication.signInWithGoogle({
+            useCredentialManager: false,
+          });
+        } catch (firstErr: unknown) {
+          const msg =
+            firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+          if (msg.includes('cancel')) {
+            throw firstErr;
+          }
+          result = await FirebaseAuthentication.signInWithGoogle({
+            useCredentialManager: true,
+          });
+        }
         const idToken = result.credential?.idToken;
         if (!idToken) {
           throw new Error(
-            'Não foi possível concluir o login nativo com o Google. Verifique se o google-services.json e o SHA-1 estão configurados no Firebase.',
+            'Não foi possível obter a credencial do Google no aparelho. Tente novamente ou entre com e-mail e senha.',
           );
         }
         const credential = GoogleAuthProvider.credential(idToken);
@@ -341,15 +356,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
 
-    // 2. iPhone / iPad em modo Tela de Início (PWA standalone) no Firebase Hosting:
-    // usa redirect na mesma origem para não abrir SFSafariViewController isolado.
+    // 2. iPhone / iPad em modo Tela de Início (PWA standalone) na mesma origem do authDomain
+    // (what-money-b3e41.firebaseapp.com): usa redirect same-origin.
+    // Em outros domínios (ex.: .web.app ou desktop), usa popup para evitar erro de redirect_uri.
     const isIosStandalone =
       typeof window !== 'undefined' &&
       /iPad|iPhone|iPod/.test(window.navigator.userAgent) &&
       ((window.navigator as { standalone?: boolean }).standalone === true ||
         window.matchMedia('(display-mode: standalone)').matches);
+    const isSameOriginAsAuthDomain =
+      typeof window !== 'undefined' &&
+      Boolean(auth.config.authDomain) &&
+      window.location.hostname === auth.config.authDomain;
 
-    if (isIosStandalone) {
+    if (isIosStandalone && isSameOriginAsAuthDomain) {
       await signInWithRedirect(auth, provider);
       return;
     }
@@ -362,8 +382,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           ? String((err as { code?: unknown }).code ?? '')
           : '';
       if (
-        code === 'auth/popup-blocked' ||
-        code === 'auth/operation-not-supported-in-this-environment'
+        (code === 'auth/popup-blocked' ||
+          code === 'auth/operation-not-supported-in-this-environment') &&
+        isSameOriginAsAuthDomain
       ) {
         await signInWithRedirect(auth, provider);
         return;
