@@ -129,6 +129,23 @@ function sanitizeIdPart(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
 }
 
+const INVOICE_PAYMENT_DESC_RE =
+  /\b(pagamento\s+(de\s+|da\s+)?fatura|pagto\s+(de\s+|da\s+)?fatura|fatura\s+(de\s+|do\s+)?cartao|pagamento\s+(de\s+|do\s+)?cartao|pagto\s+cartao|deb(ito)?\s+aut(omatico)?\s+(fatura|cartao))\b/i;
+
+function normalizeForMatch(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function daysBetweenDates(a: string, b: string): number {
+  const ta = Date.parse(`${a}T00:00:00Z`);
+  const tb = Date.parse(`${b}T00:00:00Z`);
+  if (Number.isNaN(ta) || Number.isNaN(tb)) return 999;
+  return Math.abs(Math.round((ta - tb) / 86_400_000));
+}
+
 /**
  * Converte payloads recebidos da API Pluggy (Open Finance Brasil) para o modelo
  * local em centavos inteiros, aplicando:
@@ -301,6 +318,48 @@ export function mapPluggySyncToLocalEntities(params: {
     };
   });
 
+  // Pré-varredura: identifica pagamentos de fatura reportados nos cartões de crédito (CREDIT / valor negativo)
+  interface DetectedCardPayment {
+    txId: string;
+    cardId: string;
+    date: string;
+    amountCents: number;
+    description: string;
+  }
+  const detectedCardPayments: DetectedCardPayment[] = [];
+  const latestPaymentDateByCard = new Map<string, string>();
+
+  for (const txPayload of payload.transactions) {
+    const localCardId = localCardIdByPluggyId.get(txPayload.accountId) ?? null;
+    if (!localCardId) continue;
+    if (txPayload.type !== 'CREDIT' && txPayload.amount >= 0) continue;
+
+    const absCents = Math.abs(reaisToCents(txPayload.amount));
+    if (absCents === 0) continue;
+
+    const norm = normalizeForMatch(txPayload.description || '');
+    const looksLikeInvoicePayment =
+      absCents >= 2000 ||
+      /pagamento|pagto|fatura|deb(ito)?\s*aut|recebido/.test(norm);
+
+    if (looksLikeInvoicePayment) {
+      const pDate = extractIsoDate(txPayload.date);
+      detectedCardPayments.push({
+        txId: txPayload.id,
+        cardId: localCardId,
+        date: pDate,
+        amountCents: absCents,
+        description: txPayload.description,
+      });
+      const prevLatest = latestPaymentDateByCard.get(localCardId) ?? '';
+      if (pDate > prevLatest) {
+        latestPaymentDateByCard.set(localCardId, pDate);
+      }
+    }
+  }
+
+  const matchedCardPaymentTxIds = new Set<string>();
+
   // Deduplica, repara tipos divergentes de importações antigas e auto-categoriza transações
   const newTransactions: Transaction[] = [];
   const repairedTransactions: Transaction[] = [];
@@ -319,13 +378,13 @@ export function mapPluggySyncToLocalEntities(params: {
     const localCardId = localCardIdByPluggyId.get(txPayload.accountId) ?? null;
     if (!localAccountId && !localCardId) continue;
 
-    const amountCents = Math.abs(reaisToCents(txPayload.amount));
-    if (amountCents === 0) continue;
+    const absAmountCents = Math.abs(reaisToCents(txPayload.amount));
+    if (absAmountCents === 0) continue;
 
     const isCard = Boolean(localCardId);
 
     // Em cartões de crédito no Pluggy, valores negativos ou type === 'CREDIT' são pagamentos
-    // de fatura / estornos (não compras). Ignora para não inflar gastos do cartão.
+    // de fatura / estornos (já capturados em detectedCardPayments acima).
     if (isCard && (txPayload.type === 'CREDIT' || txPayload.amount < 0)) {
       continue;
     }
@@ -337,25 +396,70 @@ export function mapPluggySyncToLocalEntities(params: {
         : txPayload.type === 'DEBIT'
           ? false
           : txPayload.amount > 0);
+
+    const txDate = extractIsoDate(txPayload.date);
+
+    // Conciliação automática: se um débito da conta bancária é pagamento de fatura de cartão,
+    // converte em `transfer` negativo vinculado ao cartão (debita da conta SEM duplicar gasto nos gráficos!)
+    let isInvoicePaymentTransfer = false;
+    let linkedInvoiceCardId: string | null = null;
+
+    if (!isCard && !isIncome) {
+      const normDesc = normalizeForMatch(txPayload.description || '');
+      const matchedCardPayment = detectedCardPayments.find(
+        (cp) =>
+          !matchedCardPaymentTxIds.has(cp.txId) &&
+          Math.abs(cp.amountCents - absAmountCents) <= 200 &&
+          daysBetweenDates(cp.date, txDate) <= 5,
+      );
+
+      if (matchedCardPayment) {
+        isInvoicePaymentTransfer = true;
+        linkedInvoiceCardId = matchedCardPayment.cardId;
+        matchedCardPaymentTxIds.add(matchedCardPayment.txId);
+      } else if (INVOICE_PAYMENT_DESC_RE.test(normDesc)) {
+        isInvoicePaymentTransfer = true;
+        linkedInvoiceCardId =
+          cardsToUpsert.find((c) => c.defaultAccountId === localAccountId)?.id ??
+          cardsToUpsert[0]?.id ??
+          existingCards[0]?.id ??
+          null;
+      }
+    }
+
     const resolvedType: Transaction['type'] = isCard
       ? 'card_expense'
-      : isIncome
-        ? 'income'
-        : 'expense';
+      : isInvoicePaymentTransfer
+        ? 'transfer'
+        : isIncome
+          ? 'income'
+          : 'expense';
+
+    const effectiveAmountCents = isInvoicePaymentTransfer
+      ? -absAmountCents
+      : absAmountCents;
 
     const existingTx = existingTxByExtId.get(txPayload.id);
     if (existingTx) {
       // Se uma sincronização antiga gravou tipo/valor/status errado, corrige automaticamente
       const nextIsPaid = isCard ? existingTx.isPaid : true;
+      const nextCardId = isCard
+        ? localCardId
+        : isInvoicePaymentTransfer
+          ? linkedInvoiceCardId
+          : existingTx.cardId;
       if (
         existingTx.type !== resolvedType ||
-        existingTx.amountCents !== amountCents ||
+        existingTx.amountCents !== effectiveAmountCents ||
+        existingTx.cardId !== nextCardId ||
         (!isCard && existingTx.isPaid !== nextIsPaid)
       ) {
         const repaired: Transaction = {
           ...existingTx,
           type: resolvedType,
-          amountCents,
+          amountCents: effectiveAmountCents,
+          cardId: nextCardId,
+          categoryId: isInvoicePaymentTransfer ? null : existingTx.categoryId,
           isPaid: nextIsPaid,
           lastSyncedAt: syncedAt,
         };
@@ -367,45 +471,48 @@ export function mapPluggySyncToLocalEntities(params: {
       continue;
     }
 
-    const direction: 'income' | 'expense' = isIncome ? 'income' : 'expense';
+    let resolvedCategoryId: string | null = null;
+    let matchedCategory: Category | undefined;
 
-    const match = inferCategoryFromMerchant(
-      txPayload.description,
-      workingCategories,
-      direction,
-    );
+    if (!isInvoicePaymentTransfer) {
+      const direction: 'income' | 'expense' = isIncome ? 'income' : 'expense';
+      const match = inferCategoryFromMerchant(
+        txPayload.description,
+        workingCategories,
+        direction,
+      );
 
-    let resolvedCategoryId = match.categoryId;
-    if (!resolvedCategoryId && match.bucket !== 'indefinido') {
-      const bp = AUTO_CATEGORY_BLUEPRINTS.find((b) => b.bucket === match.bucket);
-      if (bp) {
-        const createdCat: Category = {
-          id: bp.id,
-          name: bp.name,
-          type: bp.type,
-          isEssential: bp.isEssential,
-          icon: bp.icon,
-          color: bp.color,
-          monthlyBudgetCents: 0,
-        };
-        workingCategories.push(createdCat);
-        categoriesToUpsertMap.set(createdCat.id, createdCat);
-        resolvedCategoryId = createdCat.id;
+      resolvedCategoryId = match.categoryId;
+      if (!resolvedCategoryId && match.bucket !== 'indefinido') {
+        const bp = AUTO_CATEGORY_BLUEPRINTS.find((b) => b.bucket === match.bucket);
+        if (bp) {
+          const createdCat: Category = {
+            id: bp.id,
+            name: bp.name,
+            type: bp.type,
+            isEssential: bp.isEssential,
+            icon: bp.icon,
+            color: bp.color,
+            monthlyBudgetCents: 0,
+          };
+          workingCategories.push(createdCat);
+          categoriesToUpsertMap.set(createdCat.id, createdCat);
+          resolvedCategoryId = createdCat.id;
+        }
       }
+
+      matchedCategory = resolvedCategoryId
+        ? workingCategories.find((c) => c.id === resolvedCategoryId)
+        : undefined;
     }
 
-    const matchedCategory = resolvedCategoryId
-      ? workingCategories.find((c) => c.id === resolvedCategoryId)
-      : undefined;
-
-    const txDate = extractIsoDate(txPayload.date);
-    // Movimentação bancária vinda do banco (Pix, boleto, débito, TED) já aconteceu: sempre efetivada.
+    // Movimentação bancária vinda do banco (Pix, boleto, débito, TED, fatura paga) já aconteceu: sempre efetivada.
     const isPaid = !isCard;
 
     newTransactions.push({
       id: `tx_pluggy_${sanitizeIdPart(txPayload.id)}`,
       type: resolvedType,
-      amountCents,
+      amountCents: effectiveAmountCents,
       description: txPayload.description.trim() || 'Lançamento Open Finance',
       date: txDate,
       dueDate: txDate,
@@ -413,7 +520,7 @@ export function mapPluggySyncToLocalEntities(params: {
       isFixed: false,
       isEssential: matchedCategory?.isEssential ?? true,
       accountId: isCard ? null : localAccountId,
-      cardId: isCard ? localCardId : null,
+      cardId: isCard ? localCardId : linkedInvoiceCardId,
       categoryId: resolvedCategoryId,
       installmentGroupId: null,
       installmentCurrent: null,
@@ -421,6 +528,53 @@ export function mapPluggySyncToLocalEntities(params: {
       importHash: `pluggy_${txPayload.id}`,
       externalProvider: 'pluggy',
       externalId: txPayload.id,
+      lastSyncedAt: syncedAt,
+      createdAt: syncedAt,
+    });
+  }
+
+  // Caso o cartão tenha recebido pagamento de fatura e esteja vinculado a uma conta MANUAL
+  // (que não vem do Open Finance), gera automaticamente o débito na conta manual vinculada (sem duplicar)!
+  const allKnownAccountsById = new Map<string, Account>();
+  for (const a of existingAccounts) allKnownAccountsById.set(a.id, a);
+  for (const a of accountsMap.values()) allKnownAccountsById.set(a.id, a);
+
+  const allKnownCardsById = new Map<string, CreditCard>();
+  for (const c of existingCards) allKnownCardsById.set(c.id, c);
+  for (const c of cardsToUpsert) allKnownCardsById.set(c.id, c);
+
+  const existingIdsSet = new Set(existingTransactions.map((t) => t.id));
+
+  for (const cp of detectedCardPayments) {
+    if (matchedCardPaymentTxIds.has(cp.txId)) continue;
+    const card = allKnownCardsById.get(cp.cardId);
+    if (!card?.defaultAccountId) continue;
+    const targetAcc = allKnownAccountsById.get(card.defaultAccountId);
+    if (!targetAcc || targetAcc.externalProvider === 'pluggy') continue;
+
+    const autoTransferId = `tx_auto_inv_pay_${sanitizeIdPart(cp.txId)}`;
+    if (existingIdsSet.has(autoTransferId)) continue;
+    existingIdsSet.add(autoTransferId);
+
+    newTransactions.push({
+      id: autoTransferId,
+      type: 'transfer',
+      amountCents: -cp.amountCents,
+      description: `Pagamento Fatura ${card.name}`,
+      date: cp.date,
+      dueDate: cp.date,
+      isPaid: true,
+      isFixed: false,
+      isEssential: true,
+      accountId: targetAcc.id,
+      cardId: card.id,
+      categoryId: null,
+      installmentGroupId: null,
+      installmentCurrent: null,
+      installmentTotal: null,
+      importHash: `auto_inv_pay_${cp.txId}`,
+      externalProvider: 'pluggy',
+      externalId: `auto_inv_pay_${cp.txId}`,
       lastSyncedAt: syncedAt,
       createdAt: syncedAt,
     });

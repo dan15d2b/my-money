@@ -213,7 +213,7 @@ export function CardsTab({
   return (
     <section
       aria-label="Cartões e Contas"
-      className="flex flex-col gap-3.5 px-4 pt-4 pb-6"
+      className="mx-auto flex w-full max-w-6xl flex-col gap-3.5 px-4 pt-4 pb-6 lg:px-8"
     >
       {/* Seletor Cartões / Contas */}
       <div
@@ -364,133 +364,137 @@ export function CardsTab({
             </div>
           </div>
 
-          {/* Cartão Visual 2D (92% largura, efeito Tilt suave) */}
-          <CreditCardTilt2D
-            card={selectedCard}
-            availableLimitCents={limitSnapshot.availableLimitCents}
-            isHidden={isHidden}
-          />
-
-          {/* Barra de Limite Usado vs. Disponível */}
-          <div className="card-surface rounded-2xl p-4">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-muted">
-                Limite comprometido ({limitSnapshot.usagePercent}%)
-              </span>
-              <span
-                className={`tabular-money font-bold text-ink ${
-                  isHidden ? 'select-none blur-sm' : ''
-                }`}
-              >
-                Total: {formatCents(limitSnapshot.creditLimitCents)}
-              </span>
-            </div>
-
-            <div
-              className="mt-2.5 h-2.5 w-full overflow-hidden rounded-full"
-              style={{ backgroundColor: 'var(--color-bg-app)' }}
-            >
-              <div
-                className="h-full rounded-full transition-all duration-300"
-                style={{
-                  width: `${Math.min(100, limitSnapshot.usagePercent)}%`,
-                  backgroundColor:
-                    limitSnapshot.usagePercent >= 85
-                      ? 'var(--color-negative)'
-                      : limitSnapshot.usagePercent >= 65
-                        ? 'var(--color-warning)'
-                        : 'var(--color-projection)',
-                }}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
+            <div className="flex flex-col gap-3.5 lg:col-span-5">
+              {/* Cartão Visual 2D (efeito Tilt suave) */}
+              <CreditCardTilt2D
+                card={selectedCard}
+                availableLimitCents={limitSnapshot.availableLimitCents}
+                isHidden={isHidden}
               />
-            </div>
 
-            <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
-              <div>
-                <p className="text-muted">Usado (atual + futuras)</p>
-                <p
-                  className={`tabular-money mt-0.5 text-sm font-bold ${
-                    isHidden ? 'select-none blur-md' : ''
-                  }`}
-                  style={{ color: 'var(--color-projection)' }}
-                >
-                  {formatCents(limitSnapshot.usedLimitCents)}
-                </p>
-              </div>
-              <div className="text-right">
-                <p className="text-muted">Disponível</p>
-                <p
-                  className={`tabular-money mt-0.5 text-sm font-bold ${
-                    isHidden ? 'select-none blur-md' : ''
-                  }`}
-                  style={{ color: 'var(--color-positive)' }}
-                >
-                  {formatCents(limitSnapshot.availableLimitCents)}
-                </p>
-              </div>
-            </div>
-          </div>
+              {/* Barra de Limite Usado vs. Disponível */}
+              <div className="card-surface rounded-2xl p-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-muted">
+                    Limite comprometido ({limitSnapshot.usagePercent}%)
+                  </span>
+                  <span
+                    className={`tabular-money font-bold text-ink ${
+                      isHidden ? 'select-none blur-sm' : ''
+                    }`}
+                  >
+                    Total: {formatCents(limitSnapshot.creditLimitCents)}
+                  </span>
+                </div>
 
-          {/* Projeção rápida das próximas 3 faturas futuras */}
-          <ProGate feature="unlimited_cards" mode="overlay">
-            <div className="card-surface rounded-2xl p-3.5">
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">
-                Próximas faturas
-              </p>
-              <div className="mt-2 grid grid-cols-3 gap-2">
-                {upcomingInvoices.map((inv) => {
-                  const isSelected = inv.yearMonth === yearMonth;
-                  return (
-                    <button
-                      key={inv.yearMonth}
-                      type="button"
-                      onClick={() =>
-                        setSelectedYM({ year: inv.year, month: inv.month })
-                      }
-                      className="flex min-h-14 flex-col items-start justify-center rounded-xl border px-2.5 py-2 text-left transition-colors"
-                      style={{
-                        backgroundColor: isSelected
-                          ? 'var(--color-projection-soft)'
-                          : 'var(--color-bg-app)',
-                        borderColor: isSelected
-                          ? 'var(--color-projection)'
-                          : 'var(--color-border-subtle)',
-                      }}
+                <div
+                  className="mt-2.5 h-2.5 w-full overflow-hidden rounded-full"
+                  style={{ backgroundColor: 'var(--color-bg-app)' }}
+                >
+                  <div
+                    className="h-full rounded-full transition-all duration-300"
+                    style={{
+                      width: `${Math.min(100, limitSnapshot.usagePercent)}%`,
+                      backgroundColor:
+                        limitSnapshot.usagePercent >= 85
+                          ? 'var(--color-negative)'
+                          : limitSnapshot.usagePercent >= 65
+                            ? 'var(--color-warning)'
+                            : 'var(--color-projection)',
+                    }}
+                  />
+                </div>
+
+                <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
+                  <div>
+                    <p className="text-muted">Usado (atual + futuras)</p>
+                    <p
+                      className={`tabular-money mt-0.5 text-sm font-bold ${
+                        isHidden ? 'select-none blur-md' : ''
+                      }`}
+                      style={{ color: 'var(--color-projection)' }}
                     >
-                      <span className="text-[11px] font-semibold text-muted">
-                        {inv.label}
-                      </span>
-                      <span
-                        className={`tabular-money mt-0.5 text-xs font-bold text-ink ${
-                          isHidden ? 'select-none blur-sm' : ''
-                        }`}
-                      >
-                        {formatCents(inv.totalCents)}
-                      </span>
-                    </button>
-                  );
-                })}
+                      {formatCents(limitSnapshot.usedLimitCents)}
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-muted">Disponível</p>
+                    <p
+                      className={`tabular-money mt-0.5 text-sm font-bold ${
+                        isHidden ? 'select-none blur-md' : ''
+                      }`}
+                      style={{ color: 'var(--color-positive)' }}
+                    >
+                      {formatCents(limitSnapshot.availableLimitCents)}
+                    </p>
+                  </div>
+                </div>
               </div>
+
+              {/* Projeção rápida das próximas 3 faturas futuras */}
+              <ProGate feature="unlimited_cards" mode="overlay">
+                <div className="card-surface rounded-2xl p-3.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                    Próximas faturas
+                  </p>
+                  <div className="mt-2 grid grid-cols-3 gap-2">
+                    {upcomingInvoices.map((inv) => {
+                      const isSelected = inv.yearMonth === yearMonth;
+                      return (
+                        <button
+                          key={inv.yearMonth}
+                          type="button"
+                          onClick={() =>
+                            setSelectedYM({ year: inv.year, month: inv.month })
+                          }
+                          className="flex min-h-14 flex-col items-start justify-center rounded-xl border px-2.5 py-2 text-left transition-colors"
+                          style={{
+                            backgroundColor: isSelected
+                              ? 'var(--color-projection-soft)'
+                              : 'var(--color-bg-app)',
+                            borderColor: isSelected
+                              ? 'var(--color-projection)'
+                              : 'var(--color-border-subtle)',
+                          }}
+                        >
+                          <span className="text-[11px] font-semibold text-muted">
+                            {inv.label}
+                          </span>
+                          <span
+                            className={`tabular-money mt-0.5 text-xs font-bold text-ink ${
+                              isHidden ? 'select-none blur-sm' : ''
+                            }`}
+                          >
+                            {formatCents(inv.totalCents)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </ProGate>
             </div>
-          </ProGate>
 
-          {/* Navegador de Fatura Mês a Mês */}
-          <MonthSelector
-            year={selectedYM.year}
-            month={selectedYM.month}
-            isCurrentMonth={isCurrentMonth}
-            onPrevMonth={() =>
-              setSelectedYM((p) => addMonthsToYearMonth(p.year, p.month, -1))
-            }
-            onNextMonth={() =>
-              setSelectedYM((p) => addMonthsToYearMonth(p.year, p.month, 1))
-            }
-            onResetToToday={() =>
-              setSelectedYM({ year: currentYear, month: currentMonth })
-            }
-          />
+            <div className="flex flex-col gap-3.5 lg:col-span-7">
+              {/* Navegador de Fatura Mês a Mês */}
+              <MonthSelector
+                year={selectedYM.year}
+                month={selectedYM.month}
+                isCurrentMonth={isCurrentMonth}
+                onPrevMonth={() =>
+                  setSelectedYM((p) => addMonthsToYearMonth(p.year, p.month, -1))
+                }
+                onNextMonth={() =>
+                  setSelectedYM((p) => addMonthsToYearMonth(p.year, p.month, 1))
+                }
+                onResetToToday={() =>
+                  setSelectedYM({ year: currentYear, month: currentMonth })
+                }
+              />
 
-          {/* Card da Fatura Selecionada + Botão Pagar Fatura */}
-          <div className="card-surface rounded-2xl p-4">
+              {/* Card da Fatura Selecionada + Botão Pagar Fatura */}
+              <div className="card-surface rounded-2xl p-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <p className="text-xs font-semibold uppercase tracking-wider text-muted">
@@ -604,6 +608,8 @@ export function CardsTab({
                   ))}
                 </ul>
               )}
+            </div>
+          </div>
             </div>
           </div>
         </div>

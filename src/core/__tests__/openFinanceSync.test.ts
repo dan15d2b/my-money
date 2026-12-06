@@ -254,4 +254,67 @@ describe('openFinanceSync.ts — Sincronização Pluggy + Auto-Categorização +
     expect(limitSnap.availableLimitCents).toBe(950000);
     expect(limitSnap.usagePercent).toBe(0);
   });
+
+  it('detecta pagamento de fatura na conta bancária automaticamente, debita como transfer sem duplicar despesa e preserva saldo exato', () => {
+    const invoicePaidPayload: PluggySyncResponse = {
+      ...samplePayload,
+      accounts: samplePayload.accounts.map((a) =>
+        a.id === 'ext_acc_1'
+          ? { ...a, balance: 1760.0 }
+          : {
+              ...a,
+              balance: 0,
+              creditData: {
+                creditLimit: 9500.0,
+                availableCreditLimit: 9500.0,
+                balanceCloseDate: '2026-05-05',
+                balanceDueDate: '2026-05-12',
+              },
+            },
+      ),
+      transactions: [
+        ...samplePayload.transactions,
+        {
+          id: 'ext_card_credit_pay',
+          accountId: 'ext_card_1',
+          description: 'Pagamento recebido',
+          amount: -240.0,
+          type: 'CREDIT',
+          date: '2026-05-12',
+          status: 'POSTED',
+        },
+        {
+          id: 'ext_bank_debit_pay',
+          accountId: 'ext_acc_1',
+          description: 'DEB AUT FATURA CARTAO INTER',
+          amount: -240.0,
+          type: 'DEBIT',
+          date: '2026-05-12',
+          status: 'POSTED',
+        },
+      ],
+    };
+
+    const res = mapPluggySyncToLocalEntities({
+      payload: invoicePaidPayload,
+      existingAccounts: [],
+      existingCards: [],
+      existingCategories: baseCategories,
+      existingTransactions: [],
+    });
+
+    const bankPaymentTx = res.newTransactions.find(
+      (t) => t.externalId === 'ext_bank_debit_pay',
+    );
+    expect(bankPaymentTx?.type).toBe('transfer');
+    expect(bankPaymentTx?.amountCents).toBe(-24000);
+    expect(bankPaymentTx?.isPaid).toBe(true);
+
+    // Saldo real da conta continua batendo no centavo com R$ 1.760,00 (176000 centavos)
+    const accSnap = computeAccountBalanceSnapshot(
+      res.accountsToUpsert[0],
+      res.newTransactions,
+    );
+    expect(accSnap.realBalanceCents).toBe(176000);
+  });
 });

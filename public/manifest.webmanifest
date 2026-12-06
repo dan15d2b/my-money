@@ -4,7 +4,7 @@
   "description": "Controle financeiro local-first com Saldo Livre Real, alerta de cheque especial, cartões, metas e planejador inteligente.",
   "start_url": "/",
   "display": "standalone",
-  "orientation": "portrait",
+  "orientation": "any",
   "background_color": "#06B16B",
   "theme_color": "#0D1117",
   "lang": "pt-BR",

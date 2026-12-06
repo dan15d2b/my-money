@@ -7,6 +7,7 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  CreditCard as CreditCardIcon,
   Plus,
   Trash2,
   X,
@@ -17,6 +18,8 @@ import { useDatabase } from '../../context/DatabaseContext';
 import { usePrivacy } from '../../context/PrivacyContext';
 import { addCents, formatCents, parseInputToCents } from '../../core/currency';
 import {
+  computeCardInvoiceForMonth,
+  formatIsoDate,
   getDaysInMonth,
   getEffectiveTransactionDate,
   getYearMonthFromIsoDate,
@@ -32,12 +35,18 @@ import {
   type RecurringRule,
 } from '../../core/recurringSchedules';
 import { setTransactionPaid } from '../../database/repositories';
-import type { Account, Category, Transaction } from '../../types/finance';
+import type {
+  Account,
+  Category,
+  CreditCard,
+  Transaction,
+} from '../../types/finance';
 
 const WEEKDAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'] as const;
 
 interface BillsCalendarSectionProps {
   accounts: readonly Account[];
+  cards: readonly CreditCard[];
   categories: readonly Category[];
   transactions: readonly Transaction[];
   yearMonth: string; // YYYY-MM
@@ -46,6 +55,7 @@ interface BillsCalendarSectionProps {
 
 export function BillsCalendarSection({
   accounts,
+  cards,
   categories,
   transactions,
   yearMonth,
@@ -139,11 +149,40 @@ export function BillsCalendarSection({
     [transactions, yearMonth],
   );
 
+  // Faturas de cartão do mês posicionadas automaticamente no dia de vencimento (dueDay)
+  const cardInvoiceItems = useMemo(() => {
+    return cards
+      .map((card) => {
+        const inv = computeCardInvoiceForMonth(card, transactions, yearMonth);
+        const day = Math.min(Math.max(1, card.dueDay), daysInMonth);
+        const dueDate = formatIsoDate(year, month, day);
+        const isPaid = inv.totalCents > 0 && inv.openCents === 0;
+        const isOverdue = inv.openCents > 0 && dueDate < todayIso;
+        const isDueToday = inv.openCents > 0 && dueDate === todayIso;
+        return {
+          card,
+          inv,
+          day,
+          dueDate,
+          isPaid,
+          isOverdue,
+          isDueToday,
+        };
+      })
+      .filter((item) => item.inv.totalCents > 0);
+  }, [cards, transactions, yearMonth, daysInMonth, year, month, todayIso]);
+
   // Mapa por dia (1..31) para renderizar indicadores coloridos no calendário
   const markersByDay = useMemo(() => {
     const map = new Map<
       number,
-      { hasIncome: boolean; hasPendingExpense: boolean; hasPaidExpense: boolean; hasOverdue: boolean }
+      {
+        hasIncome: boolean;
+        hasPendingExpense: boolean;
+        hasPaidExpense: boolean;
+        hasOverdue: boolean;
+        hasCardInvoice: boolean;
+      }
     >();
 
     const ensure = (d: number) => {
@@ -154,6 +193,7 @@ export function BillsCalendarSection({
           hasPendingExpense: false,
           hasPaidExpense: false,
           hasOverdue: false,
+          hasCardInvoice: false,
         };
         map.set(d, cur);
       }
@@ -190,8 +230,24 @@ export function BillsCalendarSection({
       }
     }
 
+    for (const ci of cardInvoiceItems) {
+      const m = ensure(ci.day);
+      if (ci.isPaid) {
+        m.hasPaidExpense = true;
+      } else if (ci.isOverdue) {
+        m.hasOverdue = true;
+      } else {
+        m.hasCardInvoice = true;
+      }
+    }
+
     return map;
-  }, [occurrences, legacyFixedTxs, todayIso]);
+  }, [occurrences, legacyFixedTxs, cardInvoiceItems, todayIso]);
+
+  const visibleCardInvoices = useMemo(() => {
+    if (selectedDay === null) return cardInvoiceItems;
+    return cardInvoiceItems.filter((ci) => ci.day === selectedDay);
+  }, [cardInvoiceItems, selectedDay]);
 
   const visibleOccurrences = useMemo(() => {
     if (selectedDay === null) return occurrences;
@@ -365,7 +421,8 @@ export function BillsCalendarSection({
   const availableCategories = categories.filter((c) => c.type === formKind);
 
   return (
-    <div className="flex flex-col gap-3.5">
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
+      <div className="flex flex-col gap-3.5 lg:col-span-6">
       {/* Card do Calendário Financeiro Mensal */}
       <div className="card-surface rounded-2xl p-4">
         <div className="flex items-center justify-between gap-2">
@@ -475,8 +532,19 @@ export function BillsCalendarSection({
                         }}
                       />
                     )}
+                    {marker.hasCardInvoice && !marker.hasOverdue && (
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{
+                          backgroundColor: isSelected
+                            ? '#FFFFFF'
+                            : 'var(--color-projection)',
+                        }}
+                      />
+                    )}
                     {marker.hasPaidExpense &&
                       !marker.hasPendingExpense &&
+                      !marker.hasCardInvoice &&
                       !marker.hasOverdue && (
                         <span
                           className="h-1.5 w-1.5 rounded-full"
@@ -510,6 +578,13 @@ export function BillsCalendarSection({
                 style={{ backgroundColor: 'var(--color-warning)' }}
               />
               Conta fixa
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{ backgroundColor: 'var(--color-projection)' }}
+              />
+              Fatura cartão
             </span>
             <span className="inline-flex items-center gap-1">
               <span
@@ -740,7 +815,9 @@ export function BillsCalendarSection({
           </button>
         </form>
       )}
+      </div>
 
+      <div className="flex flex-col gap-3.5 lg:col-span-6">
       {/* Toast Lottie */}
       {toastText && (
         <div
@@ -814,18 +891,126 @@ export function BillsCalendarSection({
               : 'Agenda do mês'}
           </h3>
           <span className="text-[11px] text-muted">
-            {visibleOccurrences.length + visibleLegacyFixed.length} item(ns)
+            {visibleOccurrences.length +
+              visibleLegacyFixed.length +
+              visibleCardInvoices.length}{' '}
+            item(ns)
           </span>
         </div>
 
-        {visibleOccurrences.length === 0 && visibleLegacyFixed.length === 0 ? (
+        {visibleOccurrences.length === 0 &&
+        visibleLegacyFixed.length === 0 &&
+        visibleCardInvoices.length === 0 ? (
           <p className="mt-3 text-xs text-muted">
             {selectedDay !== null
-              ? 'Nenhuma conta fixa ou salário agendado para este dia.'
-              : 'Cadastre suas contas fixas (com dia de vencimento) e o seu salário (com a conta onde cai) usando os botões acima. O app confirma automaticamente quando cair ou for pago no banco.'}
+              ? 'Nenhuma conta fixa, fatura ou salário agendado para este dia.'
+              : 'Cadastre suas contas fixas (com dia de vencimento) e o seu salário (com a conta onde cai) usando os botões acima. Faturas de cartão e confirmações pelo banco entram automaticamente.'}
           </p>
         ) : (
           <ul className="mt-3 flex flex-col gap-2">
+            {visibleCardInvoices.map((ci) => {
+              const linkedAccName = ci.card.defaultAccountId
+                ? accountNameMap.get(ci.card.defaultAccountId)
+                : null;
+              return (
+                <li
+                  key={`inv_${ci.card.id}`}
+                  className="flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5"
+                  style={{
+                    backgroundColor: 'var(--color-bg-app)',
+                    borderColor: ci.isOverdue
+                      ? 'var(--color-negative)'
+                      : ci.isPaid
+                        ? 'var(--color-positive)'
+                        : 'var(--color-border-subtle)',
+                  }}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <span
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border"
+                      style={
+                        ci.isPaid
+                          ? {
+                              backgroundColor: 'var(--color-positive)',
+                              borderColor: 'var(--color-positive)',
+                              color: '#FFFFFF',
+                            }
+                          : {
+                              backgroundColor: 'var(--color-projection-soft)',
+                              borderColor: 'var(--color-projection)',
+                              color: 'var(--color-projection)',
+                            }
+                      }
+                    >
+                      {ci.isPaid ? (
+                        <Check className="h-4 w-4" strokeWidth={3} />
+                      ) : (
+                        <CreditCardIcon className="h-3.5 w-3.5" />
+                      )}
+                    </span>
+
+                    <div className="min-w-0">
+                      <p
+                        className={`truncate text-xs font-bold ${
+                          ci.isPaid ? 'text-muted line-through' : 'text-ink'
+                        }`}
+                      >
+                        Fatura {ci.card.name}
+                      </p>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-muted">
+                        <span>Vence dia {String(ci.day).padStart(2, '0')}</span>
+                        {linkedAccName && (
+                          <span className="inline-flex items-center gap-0.5">
+                            · <Building2 className="h-2.5 w-2.5" />{' '}
+                            {linkedAccName}
+                          </span>
+                        )}
+                        {ci.isPaid ? (
+                          <span
+                            className="inline-flex items-center gap-0.5 font-semibold"
+                            style={{ color: 'var(--color-positive)' }}
+                          >
+                            · <CheckCircle2 className="h-2.5 w-2.5" /> Paga
+                            automaticamente
+                          </span>
+                        ) : ci.isOverdue ? (
+                          <span
+                            className="font-semibold"
+                            style={{ color: 'var(--color-negative)' }}
+                          >
+                            · Fatura vencida
+                          </span>
+                        ) : ci.isDueToday ? (
+                          <span
+                            className="font-semibold"
+                            style={{ color: 'var(--color-warning)' }}
+                          >
+                            · Vence hoje
+                          </span>
+                        ) : (
+                          <span>· Aberta</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <span
+                    className={`tabular-money shrink-0 text-xs font-bold ${
+                      isHidden ? 'select-none blur-sm' : ''
+                    }`}
+                    style={{
+                      color: ci.isPaid
+                        ? 'var(--color-positive)'
+                        : 'var(--color-projection)',
+                    }}
+                  >
+                    {formatCents(
+                      ci.isPaid ? ci.inv.totalCents : ci.inv.openCents,
+                    )}
+                  </span>
+                </li>
+              );
+            })}
             {visibleOccurrences.map((occ) => {
               const isConfirmed =
                 occ.status === 'confirmed_bank' ||
@@ -1045,6 +1230,7 @@ export function BillsCalendarSection({
             })}
           </ul>
         )}
+      </div>
       </div>
     </div>
   );

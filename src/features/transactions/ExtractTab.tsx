@@ -298,7 +298,7 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
   return (
     <section
       aria-label="Extrato e Lançamentos"
-      className="flex flex-col gap-3.5 px-4 pt-4 pb-6"
+      className="mx-auto flex w-full max-w-6xl flex-col gap-3.5 px-4 pt-4 pb-6 lg:px-8"
     >
       {/* Seletor de Mês + Atalhos (Todos os meses / Atualizar Banco) */}
       <div className="flex flex-col gap-2">

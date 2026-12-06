@@ -53,14 +53,20 @@ export function TransactionRow({
   const isDueToday =
     !isFromBank && !transaction.isPaid && effectiveDate === todayIso;
 
-  const isIncome = transaction.type === 'income';
-  const amountColor = isIncome
+  const isPositive =
+    transaction.type === 'income' ||
+    (transaction.type === 'transfer' && transaction.amountCents > 0);
+  const amountColor = isPositive
     ? 'var(--color-positive)'
-    : transaction.type === 'card_expense'
+    : transaction.type === 'card_expense' || transaction.type === 'transfer'
       ? 'var(--color-text-primary)'
       : 'var(--color-negative)';
 
-  const signPrefix = isIncome ? '+' : '-';
+  const signPrefix = isPositive ? '+' : '-';
+  const effectiveCategoryLabel =
+    transaction.type === 'transfer' && transaction.cardId
+      ? 'Fatura paga'
+      : categoryName;
 
   const statusNote = isFromBank
     ? null
@@ -109,7 +115,7 @@ export function TransactionRow({
               {transaction.description}
             </p>
             <p className="mt-0.5 truncate text-xs text-muted">
-              {categoryName} · {sourceName}
+              {effectiveCategoryLabel} · {sourceName}
               {installmentLabel ? ` · ${installmentLabel}` : ''}
               {isFromBank ? ' · Banco' : ''}
             </p>
@@ -138,7 +144,7 @@ export function TransactionRow({
           style={{ color: amountColor }}
         >
           {signPrefix}
-          {formatCents(transaction.amountCents)}
+          {formatCents(Math.abs(transaction.amountCents))}
         </span>
       </button>
 
@@ -170,7 +176,7 @@ export function TransactionRow({
             ) : (
               <>
                 <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{isIncome ? 'Confirmar' : 'Marcar pago'}</span>
+                <span>{isPositive ? 'Confirmar' : 'Marcar pago'}</span>
               </>
             )}
           </button>

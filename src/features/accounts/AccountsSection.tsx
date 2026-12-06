@@ -147,7 +147,7 @@ export function AccountsSection({
           </p>
         </div>
       ) : (
-        <div className="flex flex-col gap-3">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {snapshots.map(({ account, snapshot }) => {
             const Icon = getAccountIcon(account.type);
             const overdraftPct =

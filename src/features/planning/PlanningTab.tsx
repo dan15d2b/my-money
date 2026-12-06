@@ -80,9 +80,9 @@ export function PlanningTab() {
   return (
     <section
       aria-label="Planejamento, Metas e Importador"
-      className="flex min-h-full flex-col justify-between"
+      className="mx-auto flex min-h-full w-full max-w-6xl flex-col justify-between"
     >
-      <div className="flex flex-col gap-3.5 px-4 pt-4 pb-5">
+      <div className="flex flex-col gap-3.5 px-4 pt-4 pb-5 lg:px-8">
         {/* 3 Sub-abas limpas: Fixas | Metas | Importar */}
         <div
           role="tablist"
@@ -144,6 +144,7 @@ export function PlanningTab() {
 
             <BillsCalendarSection
               accounts={accounts}
+              cards={cards}
               categories={categories}
               transactions={transactions}
               yearMonth={yearMonth}

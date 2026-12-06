@@ -235,12 +235,13 @@ export function DashboardTab({
     <section aria-label="Visão Geral Financeira" className="flex flex-col pb-4">
       {/* Faixa superior hero (Sicoob Light / Wise Dark) + Card de Saldo sobreposto */}
       <div
-        className="px-4 pt-1 pb-6"
+        className="px-4 pt-1 pb-6 lg:px-8"
         style={{
           background:
             'linear-gradient(180deg, var(--color-hero-band) 0%, var(--color-hero-band) 56%, var(--color-bg-app) 56%, var(--color-bg-app) 100%)',
         }}
       >
+        <div className="mx-auto w-full max-w-6xl">
         {hasLoadedOnce && !hasAnyData ? (
           <div className="card-surface flex flex-col items-center rounded-[26px] px-5 py-7 text-center">
             <LottieBadge
@@ -498,10 +499,11 @@ export function DashboardTab({
             )}
           </div>
         )}
+        </div>
       </div>
 
       {/* Corpo principal abaixo do Hero */}
-      <div className="flex flex-col gap-4 px-4">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 px-4 lg:px-8">
         {/* Acesso rápido (estilo Sicoob) */}
         <div>
           <h2 className="mb-2.5 text-sm font-bold text-ink">Acesso rápido</h2>
@@ -562,9 +564,9 @@ export function DashboardTab({
             triggerKey={`${yearMonth}-${revision}`}
             className="flex flex-col gap-4"
           >
-            {/* Resumo do mês (Grid 2x2 limpo estilo Neon) */}
+            {/* Resumo do mês (Grid 2x2 no retrato, 4 colunas no paisagem/PC) */}
             {widgetPrefs.showQuickGrid && (
-              <div data-stagger-item className="grid grid-cols-2 gap-3">
+              <div data-stagger-item className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <button
                   type="button"
                   onClick={() => onNavigate('extrato')}
@@ -683,26 +685,32 @@ export function DashboardTab({
               </div>
             )}
 
-            {/* Gráfico de Rosca: Como estou gastando (estilo Sicoob/referências 5 e 7) */}
-            {widgetPrefs.showCategoryChart && (
-              <div data-stagger-item>
-                <CategoryDonutChart
-                  totalCents={categoryBreakdown.totalCents}
-                  slices={categoryBreakdown.slices}
-                  isHidden={isHidden}
-                  monthLabel={monthFullLabel}
-                />
-              </div>
-            )}
+            {/* Gráficos lado a lado no PC / empilhados no retrato */}
+            {(widgetPrefs.showCategoryChart || widgetPrefs.showChart) && (
+              <div
+                data-stagger-item
+                className={`grid grid-cols-1 gap-4 ${
+                  widgetPrefs.showCategoryChart && widgetPrefs.showChart
+                    ? 'lg:grid-cols-2'
+                    : ''
+                }`}
+              >
+                {widgetPrefs.showCategoryChart && (
+                  <CategoryDonutChart
+                    totalCents={categoryBreakdown.totalCents}
+                    slices={categoryBreakdown.slices}
+                    isHidden={isHidden}
+                    monthLabel={monthFullLabel}
+                  />
+                )}
 
-            {/* Gráfico Realizado vs. Previsto */}
-            {widgetPrefs.showChart && (
-              <div data-stagger-item>
-                <RealizedVsProjectedChart
-                  data={summary.dailyProjection}
-                  todayDate={todayIso}
-                  isHidden={isHidden}
-                />
+                {widgetPrefs.showChart && (
+                  <RealizedVsProjectedChart
+                    data={summary.dailyProjection}
+                    todayDate={todayIso}
+                    isHidden={isHidden}
+                  />
+                )}
               </div>
             )}
 
