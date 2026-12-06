@@ -55,6 +55,20 @@ jobs:
       - name: Sincronizar Capacitor Android
         run: npx cap sync android
 
+      - name: Configurar google-services.json e keystore permanente (Google Sign-In nativo)
+        env:
+          ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$ANDROID_GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$ANDROID_GOOGLE_SERVICES_JSON" > android/app/google-services.json
+            echo "google-services.json configurado."
+          fi
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > android/app/my-money-debug.keystore
+            echo "Keystore permanente configurado."
+          fi
+
       - name: Compilar Android APK instalável
         run: |
           chmod +x android/gradlew

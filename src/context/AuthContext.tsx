@@ -7,6 +7,8 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import {
   createUserWithEmailAndPassword,
   getRedirectResult,
@@ -14,6 +16,7 @@ import {
   onAuthStateChanged,
   sendEmailVerification,
   sendPasswordResetEmail,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
@@ -140,51 +143,57 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    // Processa retorno de signInWithRedirect (se usado em WebView mobile)
-    void getRedirectResult(auth).catch(() => {
-      // Ignora erro de redirect pendente inexistente
-    });
+    let unsub: (() => void) | null = null;
 
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (cancelled) return;
-      setFirebaseUser(fbUser);
+    // Aguarda eventual retorno de signInWithRedirect (usado no PWA do iPhone)
+    // antes de concluir a hidratação da sessão.
+    getRedirectResult(auth)
+      .catch(() => {
+        // Ignora ausência de redirect pendente
+      })
+      .finally(() => {
+        if (cancelled) return;
+        unsub = onAuthStateChanged(auth, async (fbUser) => {
+          if (cancelled) return;
+          setFirebaseUser(fbUser);
 
-      if (!fbUser) {
-        setProfile(null);
-        setIsLoading(false);
-        return;
-      }
+          if (!fbUser) {
+            setProfile(null);
+            setIsLoading(false);
+            return;
+          }
 
-      const rawSaved = await getSetting(db, uidProfileKey(fbUser.uid));
-      if (cancelled) return;
+          const rawSaved = await getSetting(db, uidProfileKey(fbUser.uid));
+          if (cancelled) return;
 
-      const saved = parseProfileJson(rawSaved);
-      const isGoogle = fbUser.providerData.some(
-        (p) => p.providerId === 'google.com',
-      );
-      const nameParts = splitFullName(fbUser.displayName);
+          const saved = parseProfileJson(rawSaved);
+          const isGoogle = fbUser.providerData.some(
+            (p) => p.providerId === 'google.com',
+          );
+          const nameParts = splitFullName(fbUser.displayName);
 
-      const merged: UserProfile = {
-        uid: fbUser.uid,
-        firstName: saved?.firstName || nameParts.firstName,
-        lastName: saved?.lastName || nameParts.lastName,
-        phone: saved?.phone || formatBrazilianPhone(fbUser.phoneNumber ?? ''),
-        email: fbUser.email || saved?.email || '',
-        photoUrl: fbUser.photoURL || saved?.photoUrl || null,
-        provider: isGoogle ? 'google' : 'password',
-        emailVerified: isGoogle ? true : fbUser.emailVerified,
-        // Independente de entrar com Google ou e-mail, o cliente confirma seu nome/sobrenome/telefone
-        profileCompleted: saved?.profileCompleted ?? false,
-        updatedAt: saved?.updatedAt ?? new Date().toISOString(),
-      };
+          const merged: UserProfile = {
+            uid: fbUser.uid,
+            firstName: saved?.firstName || nameParts.firstName,
+            lastName: saved?.lastName || nameParts.lastName,
+            phone: saved?.phone || formatBrazilianPhone(fbUser.phoneNumber ?? ''),
+            email: fbUser.email || saved?.email || '',
+            photoUrl: fbUser.photoURL || saved?.photoUrl || null,
+            provider: isGoogle ? 'google' : 'password',
+            emailVerified: isGoogle ? true : fbUser.emailVerified,
+            // Independente de entrar com Google ou e-mail, o cliente confirma seu nome/sobrenome/telefone
+            profileCompleted: saved?.profileCompleted ?? false,
+            updatedAt: saved?.updatedAt ?? new Date().toISOString(),
+          };
 
-      setProfile(merged);
-      setIsLoading(false);
-    });
+          setProfile(merged);
+          setIsLoading(false);
+        });
+      });
 
     return () => {
       cancelled = true;
-      unsub();
+      unsub?.();
     };
   }, [db, isReady, isFirebaseConfigured]);
 
@@ -266,8 +275,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       );
     }
 
+    // 1. Android / iOS nativo (Capacitor): usa seletor nativo de contas do Google
+    // (evita bloqueio e tela branca do WebView).
+    if (Capacitor.isNativePlatform()) {
+      try {
+        const result = await FirebaseAuthentication.signInWithGoogle();
+        const idToken = result.credential?.idToken;
+        if (!idToken) {
+          throw new Error(
+            'Não foi possível concluir o login nativo com o Google. Verifique se o google-services.json e o SHA-1 estão configurados no Firebase.',
+          );
+        }
+        const credential = GoogleAuthProvider.credential(idToken);
+        await signInWithCredential(auth, credential);
+        return;
+      } catch (err: unknown) {
+        throw new Error(mapFirebaseErrorToPtBr(err));
+      }
+    }
+
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
+
+    // 2. iPhone / iPad em modo Tela de Início (PWA standalone) no Firebase Hosting:
+    // usa redirect na mesma origem para não abrir SFSafariViewController isolado.
+    const isIosStandalone =
+      typeof window !== 'undefined' &&
+      /iPad|iPhone|iPod/.test(window.navigator.userAgent) &&
+      ((window.navigator as { standalone?: boolean }).standalone === true ||
+        window.matchMedia('(display-mode: standalone)').matches);
+
+    if (isIosStandalone) {
+      await signInWithRedirect(auth, provider);
+      return;
+    }
 
     try {
       await signInWithPopup(auth, provider);
@@ -400,6 +441,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOutAccount = useCallback(async () => {
     const auth = getFirebaseAuth();
+    if (Capacitor.isNativePlatform()) {
+      await FirebaseAuthentication.signOut().catch(() => undefined);
+    }
     if (auth?.currentUser) {
       await signOut(auth);
     }

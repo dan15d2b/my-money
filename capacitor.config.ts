@@ -12,6 +12,10 @@ const config: CapacitorConfig = {
     backgroundColor: '#0D100E',
   },
   plugins: {
+    FirebaseAuthentication: {
+      skipNativeAuth: false,
+      providers: ['google.com'],
+    },
     CapacitorSQLite: {
       androidIsEncryption: true,
       androidBiometric: {

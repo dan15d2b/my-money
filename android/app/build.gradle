@@ -16,7 +16,21 @@ android {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        debug {
+            def customDebugKeystore = file('my-money-debug.keystore')
+            if (customDebugKeystore.exists()) {
+                storeFile customDebugKeystore
+                storePassword 'mymoneydebug'
+                keyAlias 'mymoneydebug'
+                keyPassword 'mymoneydebug'
+            }
+        }
+    }
     buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
         release {
             minifyEnabled true
             shrinkResources true
