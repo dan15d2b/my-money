@@ -7,6 +7,8 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { App as CapacitorApp } from '@capacitor/app';
+import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { getBackendBaseUrl } from '../core/aiProviders';
 import {
   readOpenFinanceConnections,
@@ -34,6 +36,32 @@ interface CloudSyncContextValue {
 
 const CloudSyncContext = createContext<CloudSyncContextValue | null>(null);
 
+/** Busca os dados mais recentes que o Pluggy já tem (não consome cota do banco). */
+const BANK_PULL_INTERVAL_MS = 5 * 60 * 1000;
+/** Pede ao Pluggy para ir ao banco buscar dados novos (consome cota BACEN) — no máximo 1x por hora. */
+const BANK_FORCE_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
+const FORCED_REFRESH_STORAGE_KEY = 'of_last_forced_refresh_v1';
+
+function readForcedRefreshMap(): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(FORCED_REFRESH_STORAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeForcedRefreshAt(itemId: string, atMs: number): void {
+  try {
+    const map = readForcedRefreshMap();
+    map[itemId] = atMs;
+    window.localStorage.setItem(FORCED_REFRESH_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Armazenamento indisponível: apenas não registra
+  }
+}
+
 export function CloudSyncProvider({ children }: { children: ReactNode }) {
   const {
     db,
@@ -52,7 +80,106 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
   const trackerRef = useRef<SyncTrackerState>(createEmptySyncTracker());
   const isInitializedRef = useRef(false);
   const pushTimerRef = useRef<number | null>(null);
-  const autoBankRefreshRanForUidRef = useRef<string | null>(null);
+  const bankRefreshInFlightRef = useRef(false);
+
+  /**
+   * Atualização automática do Open Finance: roda ao abrir o app, ao voltar para ele
+   * (celular/aba), ao reconectar à internet e a cada 5 min enquanto estiver aberto.
+   * Falhas não bloqueiam: a próxima tentativa acontece no próximo gatilho.
+   */
+  const runBankAutoRefresh = useCallback(async () => {
+    if (!isReady || bankRefreshInFlightRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    bankRefreshInFlightRef.current = true;
+    try {
+      const conns = await readOpenFinanceConnections(db);
+      if (conns.length === 0) return;
+
+      const nowMs = Date.now();
+      const forcedMap = readForcedRefreshMap();
+      let refreshedAny = false;
+
+      for (const conn of conns) {
+        const lastPullMs = Date.parse(conn.lastSyncedAt || '');
+        const lastForcedMs = forcedMap[conn.itemId] ?? 0;
+        const shouldForce = nowMs - lastForcedMs >= BANK_FORCE_REFRESH_INTERVAL_MS;
+        const pullIsStale =
+          Number.isNaN(lastPullMs) || nowMs - lastPullMs >= BANK_PULL_INTERVAL_MS;
+
+        if (!shouldForce && !pullIsStale) continue;
+
+        try {
+          await syncPluggyItemIntoDatabase(db, conn.itemId, {
+            institutionHint: conn.institutionName,
+            forceRefresh: shouldForce,
+          });
+          if (shouldForce) writeForcedRefreshAt(conn.itemId, nowMs);
+          refreshedAny = true;
+        } catch {
+          // Banco/servidor indisponível agora: tenta de novo no próximo gatilho
+        }
+      }
+
+      if (refreshedAny) {
+        notifyDataChanged();
+      }
+    } catch {
+      // Atualização automática em segundo plano é silenciosa
+    } finally {
+      bankRefreshInFlightRef.current = false;
+    }
+  }, [db, isReady, notifyDataChanged]);
+
+  const runBankAutoRefreshRef = useRef(runBankAutoRefresh);
+  useEffect(() => {
+    runBankAutoRefreshRef.current = runBankAutoRefresh;
+  }, [runBankAutoRefresh]);
+
+  // Gatilhos da atualização automática do Open Finance
+  useEffect(() => {
+    if (!isReady || !isAuthenticated) return;
+
+    void runBankAutoRefresh();
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void runBankAutoRefresh();
+      }
+    }, BANK_PULL_INTERVAL_MS);
+
+    const handleVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void runBankAutoRefresh();
+      }
+    };
+    const handleOnline = () => {
+      void runBankAutoRefresh();
+    };
+    document.addEventListener('visibilitychange', handleVisible);
+    window.addEventListener('online', handleOnline);
+
+    let appStateHandle: PluginListenerHandle | null = null;
+    let disposed = false;
+    if (Capacitor.isNativePlatform()) {
+      void CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) void runBankAutoRefresh();
+      }).then((handle) => {
+        if (disposed) {
+          void handle.remove();
+        } else {
+          appStateHandle = handle;
+        }
+      });
+    }
+
+    return () => {
+      disposed = true;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisible);
+      window.removeEventListener('online', handleOnline);
+      void appStateHandle?.remove();
+    };
+  }, [isAuthenticated, isReady, runBankAutoRefresh]);
 
   // Aquece silenciosamente o backend Open Finance (Render) ao abrir o app
   useEffect(() => {
@@ -114,37 +241,8 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
         unsubscribe = unsub;
         isInitializedRef.current = true;
 
-        // Auto-atualização silenciosa do Open Finance (se última sync passou de 15 min):
-        // puxa compras novas no cartão, boletos pagos, Pix e saldo atualizado sem o usuário precisar clicar.
-        if (autoBankRefreshRanForUidRef.current !== profile.uid) {
-          autoBankRefreshRanForUidRef.current = profile.uid;
-          void (async () => {
-            try {
-              const conns = await readOpenFinanceConnections(db);
-              const STALE_MS = 15 * 60 * 1000;
-              const nowMs = Date.now();
-              let refreshedAny = false;
-
-              for (const conn of conns) {
-                const lastMs = Date.parse(conn.lastSyncedAt || '');
-                if (!Number.isNaN(lastMs) && nowMs - lastMs < STALE_MS) {
-                  continue;
-                }
-                await syncPluggyItemIntoDatabase(db, conn.itemId, {
-                  institutionHint: conn.institutionName,
-                  forceRefresh: true,
-                });
-                refreshedAny = true;
-              }
-
-              if (refreshedAny && !cancelled) {
-                notifyDataChanged();
-              }
-            } catch {
-              // Atualização automática em segundo plano é silenciosa
-            }
-          })();
-        }
+        // Após restaurar os dados da nuvem (inclui as conexões bancárias), atualiza o banco
+        void runBankAutoRefreshRef.current();
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -176,7 +274,6 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
     isAuthenticated,
     isFirebaseConfigured,
     isReady,
-    notifyDataChanged,
     notifyRemoteDataApplied,
     profile?.uid,
   ]);
