@@ -4,6 +4,10 @@ import {
   getEffectiveTransactionDate,
   getYearMonthFromIsoDate,
 } from './financeEngine';
+import {
+  findMatchingMerchantRule,
+  type MerchantCategoryRule,
+} from './merchantRules';
 
 export type SemanticBucketId =
   | 'alimentacao'
@@ -321,10 +325,32 @@ export function inferCategoryFromMerchant(
   description: string,
   categories: readonly Category[],
   direction: 'income' | 'expense',
+  merchantRules?: readonly MerchantCategoryRule[],
 ): InferredCategoryMatch {
   const norm = normalize(description);
   if (!norm) {
     return { bucket: 'indefinido', categoryId: null, categoryName: 'Indefinido' };
+  }
+
+  // 1. Regras aprendidas pelo próprio usuário têm prioridade máxima (ex.: "Anísio" -> "Bar & Bebidas")
+  if (merchantRules && merchantRules.length > 0) {
+    const validCatIds = new Set(categories.map((c) => c.id));
+    const userRule = findMatchingMerchantRule(
+      description,
+      direction,
+      merchantRules,
+      validCatIds,
+    );
+    if (userRule) {
+      const cat = categories.find((c) => c.id === userRule.categoryId);
+      if (cat) {
+        return {
+          bucket: 'lazer',
+          categoryId: cat.id,
+          categoryName: cat.name,
+        };
+      }
+    }
   }
 
   const rules = direction === 'income' ? INCOME_RULES : EXPENSE_RULES;
@@ -379,6 +405,7 @@ export function computeCategoryExpenseBreakdown(params: {
   categories: readonly Category[];
   transactions: readonly Transaction[];
   yearMonth: string;
+  merchantRules?: readonly MerchantCategoryRule[];
 }): { totalCents: number; slices: CategoryExpenseSlice[] } {
   const catMap = new Map(params.categories.map((c) => [c.id, c]));
   const totals = new Map<
@@ -405,11 +432,12 @@ export function computeCategoryExpenseBreakdown(params: {
       name = cat.name;
       color = cat.color;
     } else {
-      // Tenta inferir pelo nome do estabelecimento antes de marcar Indefinido
+      // Tenta inferir pelas regras do usuário ou pelo nome do estabelecimento antes de marcar Indefinido
       const inferred = inferCategoryFromMerchant(
         tx.description,
         params.categories,
         'expense',
+        params.merchantRules,
       );
       if (inferred.bucket !== 'indefinido') {
         if (inferred.categoryId && catMap.has(inferred.categoryId)) {

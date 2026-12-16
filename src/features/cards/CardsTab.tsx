@@ -5,6 +5,8 @@ import {
   Landmark,
   Pencil,
   Plus,
+  RefreshCw,
+  Tag,
 } from 'lucide-react';
 import { ProGate } from '../../components/billing/ProGate';
 import { useDatabase } from '../../context/DatabaseContext';
@@ -22,7 +24,17 @@ import {
   computeCardLimitSnapshot,
   type SyncedBankCardLimit,
 } from '../../core/invoicePayment';
-import { readBankCardLimitsMap } from '../../core/openFinanceSync';
+import {
+  formatTransactionDisplayName,
+  readMerchantRules,
+  type MerchantCategoryRule,
+} from '../../core/merchantRules';
+import {
+  readBankCardLimitsMap,
+  readOpenFinanceConnections,
+  syncPluggyItemIntoDatabase,
+  type OpenFinanceConnectionRecord,
+} from '../../core/openFinanceSync';
 import {
   listAccounts,
   listCategories,
@@ -37,6 +49,7 @@ import type {
 } from '../../types/finance';
 import { AccountsSection } from '../accounts/AccountsSection';
 import { MonthSelector } from '../dashboard/MonthSelector';
+import { CategorizeTransactionModal } from '../transactions/CategorizeTransactionModal';
 import { CardFormModal } from './CardFormModal';
 import { CreditCardTilt2D } from './CreditCardTilt2D';
 import { PayInvoiceModal } from './PayInvoiceModal';
@@ -69,7 +82,7 @@ export function CardsTab({
   sectionNonce = 0,
   onOpenOpenFinance,
 }: CardsTabProps) {
-  const { db, isReady, revision } = useDatabase();
+  const { db, isReady, revision, notifyDataChanged } = useDatabase();
   const { isHidden } = usePrivacy();
   const { checkResourceLimit, openUpgradeModal } = useEntitlements();
 
@@ -89,6 +102,11 @@ export function CardsTab({
   const [bankCardLimits, setBankCardLimits] = useState<
     Record<string, SyncedBankCardLimit>
   >({});
+  const [merchantRules, setMerchantRules] = useState<MerchantCategoryRule[]>([]);
+  const [bankConnections, setBankConnections] = useState<
+    OpenFinanceConnectionRecord[]
+  >([]);
+  const [isSyncingCards, setIsSyncingCards] = useState(false);
 
   const [selectedCardId, setSelectedCardId] = useState<string>('');
   const [selectedYM, setSelectedYM] = useState({
@@ -99,6 +117,8 @@ export function CardsTab({
   const [isCardFormOpen, setIsCardFormOpen] = useState(false);
   const [editingCard, setEditingCard] = useState<CreditCard | null>(null);
   const [isPayModalOpen, setIsPayModalOpen] = useState(false);
+  const [categorizingTx, setCategorizingTx] = useState<Transaction | null>(null);
+  const [categoryFeedback, setCategoryFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isReady) return;
@@ -110,13 +130,17 @@ export function CardsTab({
       listCategories(db),
       listTransactions(db),
       readBankCardLimitsMap(db),
-    ]).then(([accs, crds, cats, txs, cardLimits]) => {
+      readOpenFinanceConnections(db),
+      readMerchantRules(db),
+    ]).then(([accs, crds, cats, txs, cardLimits, conns, mRules]) => {
       if (cancelled) return;
       setAccounts(accs);
       setCards(crds);
       setCategories(cats);
       setTransactions(txs);
       setBankCardLimits(cardLimits);
+      setBankConnections(conns);
+      setMerchantRules(mRules);
 
       if (crds.length > 0) {
         setSelectedCardId((prev) =>
@@ -133,7 +157,7 @@ export function CardsTab({
   }, [db, isReady, revision]);
 
   const categoryMap = useMemo(
-    () => new Map(categories.map((c) => [c.id, c.name])),
+    () => new Map(categories.map((c) => [c.id, c])),
     [categories],
   );
 
@@ -146,24 +170,42 @@ export function CardsTab({
   const isCurrentMonth =
     selectedYM.year === currentYear && selectedYM.month === currentMonth;
 
+  const selectedSyncedLimit = selectedCard
+    ? (bankCardLimits[selectedCard.id] ?? null)
+    : null;
+
   const limitSnapshot = useMemo(
     () =>
       selectedCard
         ? computeCardLimitSnapshot(
             selectedCard,
             transactions,
-            bankCardLimits[selectedCard.id] ?? null,
+            selectedSyncedLimit,
           )
         : null,
-    [selectedCard, transactions, bankCardLimits],
+    [selectedCard, transactions, selectedSyncedLimit],
   );
 
   const invoiceSummary = useMemo(
     () =>
       selectedCard
-        ? computeCardInvoiceForMonth(selectedCard, transactions, yearMonth)
+        ? computeCardInvoiceForMonth(
+            selectedCard,
+            transactions,
+            yearMonth,
+            selectedSyncedLimit,
+          )
         : null,
-    [selectedCard, transactions, yearMonth],
+    [selectedCard, transactions, yearMonth, selectedSyncedLimit],
+  );
+
+  const isOfficialBankInvoice = Boolean(
+    selectedCard?.externalProvider === 'pluggy' &&
+      (selectedSyncedLimit?.billsByMonth?.[yearMonth] ||
+        (selectedSyncedLimit?.currentBillDueDate &&
+          getYearMonthFromIsoDate(selectedSyncedLimit.currentBillDueDate) ===
+            yearMonth &&
+          typeof selectedSyncedLimit.currentBillCents === 'number')),
   );
 
   const invoiceItems = useMemo(() => {
@@ -183,7 +225,12 @@ export function CardsTab({
     return [1, 2, 3].map((offset) => {
       const ym = addMonthsToYearMonth(currentYear, currentMonth, offset);
       const ymStr = formatYearMonth(ym.year, ym.month);
-      const inv = computeCardInvoiceForMonth(selectedCard, transactions, ymStr);
+      const inv = computeCardInvoiceForMonth(
+        selectedCard,
+        transactions,
+        ymStr,
+        selectedSyncedLimit,
+      );
       return {
         year: ym.year,
         month: ym.month,
@@ -193,7 +240,39 @@ export function CardsTab({
         openCents: inv.openCents,
       };
     });
-  }, [selectedCard, transactions, currentYear, currentMonth]);
+  }, [selectedCard, transactions, currentYear, currentMonth, selectedSyncedLimit]);
+
+  const handleSyncBankCards = async () => {
+    if (bankConnections.length === 0) {
+      onOpenOpenFinance?.();
+      return;
+    }
+    if (isSyncingCards) return;
+    setIsSyncingCards(true);
+    try {
+      for (const conn of bankConnections) {
+        await syncPluggyItemIntoDatabase(db, conn.itemId, {
+          institutionHint: conn.institutionName,
+          forceRefresh: true,
+        });
+      }
+      notifyDataChanged();
+      setCategoryFeedback('Cartões e faturas sincronizados com o Open Finance.');
+      window.setTimeout(() => {
+        setCategoryFeedback((curr) =>
+          curr === 'Cartões e faturas sincronizados com o Open Finance.'
+            ? null
+            : curr,
+        );
+      }, 3600);
+    } catch {
+      setCategoryFeedback(
+        'Não foi possível atualizar agora. Verifique a conexão no Open Finance.',
+      );
+    } finally {
+      setIsSyncingCards(false);
+    }
+  };
 
   const handleOpenNewCard = () => {
     const limitCheck = checkResourceLimit('credit_cards', cards.length);
@@ -335,6 +414,34 @@ export function CardsTab({
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
+              {onOpenOpenFinance && (
+                <button
+                  type="button"
+                  disabled={isSyncingCards}
+                  onClick={() => void handleSyncBankCards()}
+                  aria-label="Sincronizar cartões do Open Finance"
+                  title={
+                    bankConnections.length > 0
+                      ? 'Atualizar cartões e faturas do banco'
+                      : 'Conectar cartões via Open Finance'
+                  }
+                  className="flex h-11 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold disabled:opacity-50"
+                  style={{
+                    backgroundColor: 'var(--color-bg-surface)',
+                    borderColor: 'var(--color-brand)',
+                    color: 'var(--color-brand)',
+                  }}
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${isSyncingCards ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span className="hidden sm:inline">
+                    {isSyncingCards ? 'Atualizando...' : 'Atualizar'}
+                  </span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => handleOpenEditCard(selectedCard)}
@@ -501,6 +608,14 @@ export function CardsTab({
                   Fatura do mês · Vence dia{' '}
                   {String(selectedCard.dueDay).padStart(2, '0')}
                 </p>
+                {isOfficialBankInvoice && (
+                  <p
+                    className="mt-0.5 text-[10px] font-semibold"
+                    style={{ color: 'var(--color-brand)' }}
+                  >
+                    Valor oficial sincronizado com o banco
+                  </p>
+                )}
                 <p
                   className={`tabular-money mt-1 text-2xl font-bold transition-[filter] duration-200 ${
                     isHidden ? 'select-none blur-md' : ''
@@ -567,9 +682,26 @@ export function CardsTab({
               className="mt-4 border-t pt-3"
               style={{ borderColor: 'var(--color-border-subtle)' }}
             >
-              <p className="text-xs font-semibold text-muted">
-                Lançamentos da fatura ({invoiceItems.length})
-              </p>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-muted">
+                  Lançamentos da fatura ({invoiceItems.length})
+                </p>
+                <span className="text-[10px] text-muted">
+                  Toque na tag p/ categorizar
+                </span>
+              </div>
+
+              {categoryFeedback && (
+                <p
+                  className="mt-2 rounded-xl px-3 py-2 text-[11px] font-semibold"
+                  style={{
+                    backgroundColor: 'var(--color-positive-soft)',
+                    color: 'var(--color-positive)',
+                  }}
+                >
+                  {categoryFeedback}
+                </p>
+              )}
 
               {invoiceItems.length === 0 ? (
                 <p className="mt-2 text-xs text-muted">
@@ -577,35 +709,76 @@ export function CardsTab({
                 </p>
               ) : (
                 <ul className="mt-2.5 flex flex-col gap-2">
-                  {invoiceItems.map((item) => (
-                    <li
-                      key={item.id}
-                      className="flex items-center justify-between gap-2 rounded-xl px-3 py-2.5"
-                      style={{ backgroundColor: 'var(--color-bg-app)' }}
-                    >
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold text-ink">
-                          {item.description}
-                        </p>
-                        <p className="text-[11px] text-muted">
-                          {item.date.split('-').reverse().slice(0, 2).join('/')}{' '}
-                          ·{' '}
-                          {item.categoryId
-                            ? (categoryMap.get(item.categoryId) ?? 'Geral')
-                            : 'Geral'}
-                          {item.isPaid ? ' · Paga' : ''}
-                        </p>
-                      </div>
-
-                      <span
-                        className={`tabular-money shrink-0 text-xs font-bold text-ink ${
-                          isHidden ? 'select-none blur-sm' : ''
-                        }`}
+                  {invoiceItems.map((item) => {
+                    const catObj = item.categoryId
+                      ? (categoryMap.get(item.categoryId) ?? null)
+                      : null;
+                    const { displayTitle } = formatTransactionDisplayName(
+                      item,
+                      merchantRules,
+                    );
+                    return (
+                      <li
+                        key={item.id}
+                        className="flex items-center justify-between gap-2 rounded-xl px-3 py-2.5"
+                        style={{ backgroundColor: 'var(--color-bg-app)' }}
                       >
-                        {formatCents(item.amountCents)}
-                      </span>
-                    </li>
-                  ))}
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-semibold text-ink">
+                            {displayTitle}
+                          </p>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                            <span>
+                              {item.date.split('-').reverse().slice(0, 2).join('/')}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setCategorizingTx(item)}
+                              className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition-transform active:scale-95"
+                              style={
+                                catObj
+                                  ? {
+                                      backgroundColor: 'var(--color-bg-surface)',
+                                      borderColor: 'var(--color-border-subtle)',
+                                      color: 'var(--color-text-secondary)',
+                                    }
+                                  : {
+                                      backgroundColor: 'var(--color-warning-soft)',
+                                      borderColor: 'var(--color-warning)',
+                                      color: 'var(--color-warning)',
+                                    }
+                              }
+                            >
+                              {catObj ? (
+                                <>
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full"
+                                    style={{ backgroundColor: catObj.color }}
+                                    aria-hidden="true"
+                                  />
+                                  <span>{catObj.name}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Tag className="h-2.5 w-2.5" aria-hidden="true" />
+                                  <span>Categorizar</span>
+                                </>
+                              )}
+                            </button>
+                            {item.isPaid && <span>· Paga</span>}
+                          </div>
+                        </div>
+
+                        <span
+                          className={`tabular-money shrink-0 text-xs font-bold text-ink ${
+                            isHidden ? 'select-none blur-sm' : ''
+                          }`}
+                        >
+                          {formatCents(item.amountCents)}
+                        </span>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -630,6 +803,19 @@ export function CardsTab({
         accounts={accounts}
         transactions={transactions}
         onClose={() => setIsPayModalOpen(false)}
+      />
+
+      <CategorizeTransactionModal
+        transaction={categorizingTx}
+        categories={categories}
+        allTransactions={transactions}
+        onClose={() => setCategorizingTx(null)}
+        onSaved={(msg) => {
+          setCategoryFeedback(msg);
+          window.setTimeout(() => {
+            setCategoryFeedback((curr) => (curr === msg ? null : curr));
+          }, 3600);
+        }}
       />
     </section>
   );

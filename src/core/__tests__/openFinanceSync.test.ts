@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import type { Category } from '../../types/finance';
-import { computeAccountBalanceSnapshot } from '../financeEngine';
+import type { Category, Transaction } from '../../types/finance';
+import {
+  computeAccountBalanceSnapshot,
+  computeCardInvoiceForMonth,
+} from '../financeEngine';
 import { computeCardLimitSnapshot } from '../invoicePayment';
 import {
   mapPluggySyncToLocalEntities,
@@ -316,5 +319,296 @@ describe('openFinanceSync.ts — Sincronização Pluggy + Auto-Categorização +
       res.newTransactions,
     );
     expect(accSnap.realBalanceCents).toBe(176000);
+  });
+
+  it('concilia automaticamente salário/conta fixa manual com o Pix real do banco sem duplicar receita', () => {
+    const manualSalaryTx: Transaction = {
+      id: 'tx_manual_salario_quinzena',
+      type: 'income',
+      amountCents: 126600,
+      description: 'Salario quinzena',
+      date: '2026-12-16',
+      dueDate: '2026-12-16',
+      isPaid: false,
+      isFixed: true,
+      isEssential: true,
+      accountId: null, // "Sem conta", igual ao print do usuário
+      cardId: null,
+      categoryId: 'cat_salario',
+      installmentGroupId: null,
+      installmentCurrent: null,
+      installmentTotal: null,
+      importHash: null,
+      externalProvider: null,
+      externalId: null,
+      lastSyncedAt: null,
+      createdAt: '2026-12-01T10:00:00.000Z',
+    };
+
+    const sicoobPayload: PluggySyncResponse = {
+      mode: 'pluggy_live',
+      itemId: 'item_sicoob',
+      institutionName: 'Sicoob',
+      syncedAt: '2026-12-15T22:00:00.000Z',
+      accounts: [
+        {
+          id: 'ext_sicoob_acc',
+          name: 'Sicoob',
+          type: 'BANK',
+          subtype: 'CHECKING_ACCOUNT',
+          balance: 1266.0,
+        },
+      ],
+      transactions: [
+        {
+          id: 'ext_pix_salario_15',
+          accountId: 'ext_sicoob_acc',
+          description:
+            'PIX RECEBIDO - OUTRA IF - Pix recebido|@Cont Cort Serv Graficos|@02.047.027 0001-65|@',
+          amount: 1266.0,
+          type: 'CREDIT',
+          date: '2026-12-15',
+          status: 'POSTED',
+        },
+      ],
+    };
+
+    const categoriesWithSalary: Category[] = [
+      ...baseCategories,
+      {
+        id: 'cat_salario',
+        name: 'Salário',
+        type: 'income',
+        isEssential: true,
+        icon: 'briefcase',
+        color: '#10B981',
+        monthlyBudgetCents: 0,
+      },
+    ];
+
+    const res = mapPluggySyncToLocalEntities({
+      payload: sicoobPayload,
+      existingAccounts: [],
+      existingCards: [],
+      existingCategories: categoriesWithSalary,
+      existingTransactions: [manualSalaryTx],
+    });
+
+    // O lançamento manual duplicado deve ser marcado para exclusão
+    expect(res.manualDuplicateIdsToDelete).toEqual(['tx_manual_salario_quinzena']);
+    // O Pix real do banco deve herdar a categoria Salário e isFixed = true
+    expect(res.newTransactions).toHaveLength(1);
+    expect(res.newTransactions[0].categoryId).toBe('cat_salario');
+    expect(res.newTransactions[0].isFixed).toBe(true);
+    expect(res.newTransactions[0].isPaid).toBe(true);
+    expect(res.newTransactions[0].amountCents).toBe(126600);
+  });
+
+  it('usa faturas oficiais (/bills) e ciclo de fechamento do cartão para calcular o valor exato da fatura', () => {
+    const cardPayload: PluggySyncResponse = {
+      mode: 'pluggy_live',
+      itemId: 'item_nubank',
+      institutionName: 'Nubank',
+      syncedAt: '2026-12-15T22:00:00.000Z',
+      accounts: [
+        {
+          id: 'ext_nubank_card',
+          name: 'Nubank Ultravioleta',
+          type: 'CREDIT',
+          subtype: 'CREDIT_CARD',
+          balance: 842.3,
+          creditData: {
+            creditLimit: 5000.0,
+            availableCreditLimit: 4157.7,
+            balanceCloseDate: '2026-12-05',
+            balanceDueDate: '2026-12-18',
+          },
+          bills: [
+            {
+              id: 'bill_dez_2026',
+              dueDate: '2026-12-18',
+              billClosingDate: '2026-12-05',
+              totalAmount: 842.3,
+            },
+          ],
+        },
+      ],
+      transactions: [
+        {
+          id: 'ext_nu_tx_nov20',
+          accountId: 'ext_nubank_card',
+          description: 'Mercado Extra',
+          amount: 210.0,
+          type: 'DEBIT',
+          date: '2026-11-20', // após fechamento dia 05 -> entra na fatura de DEZEMBRO!
+          status: 'POSTED',
+          creditCardMetadata: {
+            billId: 'bill_dez_2026',
+            installmentNumber: 2,
+            totalInstallments: 4,
+          },
+        },
+      ],
+    };
+
+    const res = mapPluggySyncToLocalEntities({
+      payload: cardPayload,
+      existingAccounts: [],
+      existingCards: [],
+      existingCategories: baseCategories,
+      existingTransactions: [],
+    });
+
+    const card = res.cardsToUpsert[0];
+    const tx = res.newTransactions[0];
+    // Compra de 20/11 vinculada ao bill_dez_2026 cai na fatura de 18/12/2026
+    expect(tx.dueDate).toBe('2026-12-18');
+    expect(tx.installmentCurrent).toBe(2);
+    expect(tx.installmentTotal).toBe(4);
+    expect(tx.isPaid).toBe(false);
+
+    // Valor oficial da fatura de dezembro bate no centavo com o banco (R$ 842,30)
+    const inv = computeCardInvoiceForMonth(
+      card,
+      res.newTransactions,
+      '2026-12',
+      res.bankCardLimits[card.id],
+    );
+    expect(inv.totalCents).toBe(84230);
+    expect(inv.openCents).toBe(84230);
+  });
+
+  it('classifica resgate/aplicação automática e transferência mesma titularidade como transfer sem inflar receitas ou saídas', () => {
+    const sweepPayload: PluggySyncResponse = {
+      mode: 'pluggy_live',
+      itemId: 'item_bb',
+      institutionName: 'Banco do Brasil',
+      syncedAt: '2026-12-15T22:00:00.000Z',
+      accounts: [
+        {
+          id: 'ext_bb_acc',
+          name: 'BB Conta',
+          type: 'BANK',
+          subtype: 'CHECKING_ACCOUNT',
+          balance: 1000.0,
+        },
+      ],
+      transactions: [
+        {
+          id: 'ext_resgate',
+          accountId: 'ext_bb_acc',
+          description: 'RESGATE AUTOMATICO CDB',
+          amount: 500.0,
+          type: 'CREDIT',
+          date: '2026-12-10',
+          status: 'POSTED',
+        },
+        {
+          id: 'ext_aplic',
+          accountId: 'ext_bb_acc',
+          description: 'APLICACAO AUTOMATICA RDB',
+          amount: -300.0,
+          type: 'DEBIT',
+          date: '2026-12-11',
+          status: 'POSTED',
+        },
+      ],
+    };
+
+    const res = mapPluggySyncToLocalEntities({
+      payload: sweepPayload,
+      existingAccounts: [],
+      existingCards: [],
+      existingCategories: baseCategories,
+      existingTransactions: [],
+    });
+
+    const resgate = res.newTransactions.find((t) => t.externalId === 'ext_resgate');
+    const aplic = res.newTransactions.find((t) => t.externalId === 'ext_aplic');
+    expect(resgate?.type).toBe('transfer');
+    expect(resgate?.amountCents).toBe(50000);
+    expect(aplic?.type).toBe('transfer');
+    expect(aplic?.amountCents).toBe(-30000);
+
+    // Saldo real da conta continua batendo exato com R$ 1.000,00
+    const accSnap = computeAccountBalanceSnapshot(
+      res.accountsToUpsert[0],
+      res.newTransactions,
+    );
+    expect(accSnap.realBalanceCents).toBe(100000);
+  });
+
+  it('detecta Pix próprio pelo nome do titular logado (multi-usuário) e pareamento entre duas contas do usuário', () => {
+    const selfPixPayload: PluggySyncResponse = {
+      mode: 'pluggy_live',
+      itemId: 'item_multi',
+      institutionName: 'BRB / Sicoob',
+      syncedAt: '2026-12-15T22:00:00.000Z',
+      accounts: [
+        {
+          id: 'ext_acc_a',
+          name: 'Conta A',
+          type: 'BANK',
+          subtype: 'CHECKING_ACCOUNT',
+          balance: 600.0,
+        },
+        {
+          id: 'ext_acc_b',
+          name: 'Conta B',
+          type: 'BANK',
+          subtype: 'CHECKING_ACCOUNT',
+          balance: 400.0,
+        },
+      ],
+      transactions: [
+        {
+          id: 'ext_self_by_name',
+          accountId: 'ext_acc_a',
+          description: 'PIX RECEBIDO - CARLOS EDUARDO PEREIRA',
+          amount: 250.0,
+          type: 'CREDIT',
+          date: '2026-12-10',
+          status: 'POSTED',
+        },
+        {
+          id: 'ext_pair_out',
+          accountId: 'ext_acc_a',
+          description: 'PIX ENVIADO CONTA DIGITAL',
+          amount: -400.0,
+          type: 'DEBIT',
+          date: '2026-12-12',
+          status: 'POSTED',
+        },
+        {
+          id: 'ext_pair_in',
+          accountId: 'ext_acc_b',
+          description: 'PIX RECEBIDO CONTA DIGITAL',
+          amount: 400.0,
+          type: 'CREDIT',
+          date: '2026-12-12',
+          status: 'POSTED',
+        },
+      ],
+    };
+
+    const res = mapPluggySyncToLocalEntities({
+      payload: selfPixPayload,
+      existingAccounts: [],
+      existingCards: [],
+      existingCategories: baseCategories,
+      existingTransactions: [],
+      ownerFullName: 'Carlos Pereira', // dinâmico do perfil logado!
+    });
+
+    const selfNamed = res.newTransactions.find((t) => t.externalId === 'ext_self_by_name');
+    const pairOut = res.newTransactions.find((t) => t.externalId === 'ext_pair_out');
+    const pairIn = res.newTransactions.find((t) => t.externalId === 'ext_pair_in');
+
+    expect(selfNamed?.type).toBe('transfer');
+    expect(selfNamed?.amountCents).toBe(25000);
+    expect(pairOut?.type).toBe('transfer');
+    expect(pairOut?.amountCents).toBe(-40000);
+    expect(pairIn?.type).toBe('transfer');
+    expect(pairIn?.amountCents).toBe(40000);
   });
 });

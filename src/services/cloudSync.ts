@@ -20,11 +20,16 @@ import {
   type OpenFinanceConnectionRecord,
 } from '../core/openFinanceSync';
 import {
+  readMerchantRules,
+  saveMerchantRules,
+  type MerchantCategoryRule,
+} from '../core/merchantRules';
+import {
   listRecurringRules,
   saveRecurringRules,
   type RecurringRule,
 } from '../core/recurringSchedules';
-import type { UserProfile } from '../core/userProfile';
+import { isUserProfileComplete, type UserProfile } from '../core/userProfile';
 import type { DatabaseAdapter } from '../database/adapter';
 import {
   deleteAccount,
@@ -64,7 +69,7 @@ export interface CloudCoreDoc {
   schemaVersion: number;
   updatedAt: string;
   updatedByDevice: string;
-  profile: {
+  profile?: {
     firstName: string;
     lastName: string;
     phone: string;
@@ -76,12 +81,14 @@ export interface CloudCoreDoc {
   goals: Record<string, Goal>;
   openFinanceConnections: OpenFinanceConnectionRecord[];
   recurringRules?: Record<string, RecurringRule>;
+  merchantRules?: Record<string, MerchantCategoryRule>;
   cardBankLimits?: Record<string, SyncedBankCardLimit>;
   deletedAccountIds: Record<string, string>;
   deletedCardIds: Record<string, string>;
   deletedCategoryIds: Record<string, string>;
   deletedGoalIds: Record<string, string>;
   deletedRecurringRuleIds?: Record<string, string>;
+  deletedMerchantRuleIds?: Record<string, string>;
 }
 
 export interface CloudTxMonthDoc {
@@ -100,6 +107,7 @@ export interface SyncTrackerState {
   goalIds: Set<string>;
   connectionIds: Set<string>;
   recurringRuleIds: Set<string>;
+  merchantRuleIds: Set<string>;
   txMonthById: Map<string, string>;
   deletedAccountIds: Record<string, string>;
   deletedCardIds: Record<string, string>;
@@ -107,6 +115,7 @@ export interface SyncTrackerState {
   deletedGoalIds: Record<string, string>;
   deletedConnectionIds: Record<string, string>;
   deletedRecurringRuleIds: Record<string, string>;
+  deletedMerchantRuleIds: Record<string, string>;
   deletedTxIdsByMonth: Record<string, Record<string, string>>;
   lastCoreHash: string;
   lastMonthHashes: Map<string, string>;
@@ -120,6 +129,7 @@ export function createEmptySyncTracker(): SyncTrackerState {
     goalIds: new Set(),
     connectionIds: new Set(),
     recurringRuleIds: new Set(),
+    merchantRuleIds: new Set(),
     txMonthById: new Map(),
     deletedAccountIds: {},
     deletedCardIds: {},
@@ -127,6 +137,7 @@ export function createEmptySyncTracker(): SyncTrackerState {
     deletedGoalIds: {},
     deletedConnectionIds: {},
     deletedRecurringRuleIds: {},
+    deletedMerchantRuleIds: {},
     deletedTxIdsByMonth: {},
     lastCoreHash: '',
     lastMonthHashes: new Map(),
@@ -203,6 +214,7 @@ export async function readLocalSnapshot(db: DatabaseAdapter) {
     transactions,
     connections,
     recurringRules,
+    merchantRules,
     cardBankLimits,
   ] = await Promise.all([
     listAccounts(db, { includeArchived: true }),
@@ -212,6 +224,7 @@ export async function readLocalSnapshot(db: DatabaseAdapter) {
     listTransactions(db),
     readLocalConnections(db),
     listRecurringRules(db),
+    readMerchantRules(db),
     readBankCardLimitsMap(db),
   ]);
   return {
@@ -222,6 +235,7 @@ export async function readLocalSnapshot(db: DatabaseAdapter) {
     transactions,
     connections,
     recurringRules,
+    merchantRules,
     cardBankLimits,
   };
 }
@@ -264,6 +278,7 @@ export function seedTrackerFromLocal(
   tracker.goalIds = new Set(local.goals.map((g) => g.id));
   tracker.connectionIds = new Set(local.connections.map((c) => c.itemId));
   tracker.recurringRuleIds = new Set(local.recurringRules.map((r) => r.id));
+  tracker.merchantRuleIds = new Set(local.merchantRules.map((r) => r.id));
   tracker.txMonthById = new Map();
   for (const tx of local.transactions) {
     tracker.txMonthById.set(
@@ -291,6 +306,10 @@ export async function applyRemoteCoreDoc(
   Object.assign(
     tracker.deletedRecurringRuleIds,
     remote.deletedRecurringRuleIds ?? {},
+  );
+  Object.assign(
+    tracker.deletedMerchantRuleIds,
+    remote.deletedMerchantRuleIds ?? {},
   );
 
   // Aplica deleções remotas no SQLite local
@@ -408,6 +427,27 @@ export async function applyRemoteCoreDoc(
     changed = true;
   }
 
+  // Mescla regras personalizadas de categorização por estabelecimento
+  const localMerchantRules = await readMerchantRules(db);
+  const merchantRulesMap = new Map<string, MerchantCategoryRule>();
+  for (const mr of localMerchantRules) {
+    if (!tracker.deletedMerchantRuleIds[mr.id]) {
+      merchantRulesMap.set(mr.id, mr);
+    }
+  }
+  for (const mr of Object.values(remote.merchantRules ?? {})) {
+    if (!mr?.id || tracker.deletedMerchantRuleIds[mr.id]) continue;
+    const prev = merchantRulesMap.get(mr.id);
+    if (!prev || (mr.updatedAt ?? '') >= (prev.updatedAt ?? '')) {
+      merchantRulesMap.set(mr.id, mr);
+    }
+  }
+  const mergedMerchantRules = Array.from(merchantRulesMap.values());
+  if (JSON.stringify(mergedMerchantRules) !== JSON.stringify(localMerchantRules)) {
+    await saveMerchantRules(db, mergedMerchantRules);
+    changed = true;
+  }
+
   // Mescla limites reais de cartão reportados pelo Open Finance
   if (remote.cardBankLimits && typeof remote.cardBankLimits === 'object') {
     const localLimits = await readBankCardLimitsMap(db);
@@ -424,6 +464,15 @@ export async function applyRemoteCoreDoc(
           creditLimitCents: Math.round(Number(limit.creditLimitCents ?? 0)),
           usedLimitCents: Math.round(Number(limit.usedLimitCents ?? 0)),
           availableLimitCents: Math.round(Number(limit.availableLimitCents ?? 0)),
+          ...(typeof limit.currentBillCents === 'number'
+            ? { currentBillCents: Math.round(limit.currentBillCents) }
+            : {}),
+          ...(typeof limit.currentBillDueDate === 'string'
+            ? { currentBillDueDate: limit.currentBillDueDate }
+            : {}),
+          ...(limit.billsByMonth && typeof limit.billsByMonth === 'object'
+            ? { billsByMonth: limit.billsByMonth }
+            : {}),
           syncedAt: limit.syncedAt ?? new Date().toISOString(),
         };
         limitsChanged = true;
@@ -569,6 +618,16 @@ export async function pushLocalStateToFirestore(params: {
     delete tracker.deletedRecurringRuleIds[id];
   }
 
+  const currentMerchantRuleIds = new Set(local.merchantRules.map((r) => r.id));
+  for (const oldId of tracker.merchantRuleIds) {
+    if (!currentMerchantRuleIds.has(oldId)) {
+      tracker.deletedMerchantRuleIds[oldId] = nowIso;
+    }
+  }
+  for (const id of currentMerchantRuleIds) {
+    delete tracker.deletedMerchantRuleIds[id];
+  }
+
   const byMonth = groupTransactionsByMonth(local.transactions);
   const currentTxIds = new Set(local.transactions.map((t) => t.id));
   const affectedMonths = new Set<string>(byMonth.keys());
@@ -589,27 +648,35 @@ export async function pushLocalStateToFirestore(params: {
     }
   }
 
+  const hasCompleteProfile = isUserProfileComplete(profile);
+
   // 1. Documento core (contas, cartões, categorias, metas, conexões Open Finance, regras do calendário e perfil)
   const coreContent = stripUndefinedDeep({
     schemaVersion: SCHEMA_VERSION,
-    profile: {
-      firstName: profile.firstName,
-      lastName: profile.lastName,
-      phone: profile.phone,
-      email: profile.email,
-    },
+    ...(hasCompleteProfile
+      ? {
+          profile: {
+            firstName: profile.firstName,
+            lastName: profile.lastName,
+            phone: profile.phone,
+            email: profile.email,
+          },
+        }
+      : {}),
     accounts: toRecord(local.accounts),
     creditCards: toRecord(local.cards),
     categories: toRecord(local.categories),
     goals: toRecord(local.goals),
     openFinanceConnections: local.connections,
     recurringRules: toRecord(local.recurringRules),
+    merchantRules: toRecord(local.merchantRules),
     cardBankLimits: local.cardBankLimits,
     deletedAccountIds: tracker.deletedAccountIds,
     deletedCardIds: tracker.deletedCardIds,
     deletedCategoryIds: tracker.deletedCategoryIds,
     deletedGoalIds: tracker.deletedGoalIds,
     deletedRecurringRuleIds: tracker.deletedRecurringRuleIds,
+    deletedMerchantRuleIds: tracker.deletedMerchantRuleIds,
   });
 
   const coreHash = stableHash(coreContent);
@@ -619,19 +686,23 @@ export async function pushLocalStateToFirestore(params: {
       updatedAt: nowIso,
       updatedByDevice: deviceId,
     };
-    await setDoc(doc(firestore, 'users', uid, 'sync', 'core'), corePayload);
-    await setDoc(
-      doc(firestore, 'users', uid),
-      stripUndefinedDeep({
-        email: profile.email,
-        firstName: profile.firstName,
-        lastName: profile.lastName,
-        phone: profile.phone,
-        updatedAt: nowIso,
-        deviceId,
-      }),
-      { merge: true },
-    );
+    await setDoc(doc(firestore, 'users', uid, 'sync', 'core'), corePayload, {
+      merge: !hasCompleteProfile,
+    });
+    if (hasCompleteProfile) {
+      await setDoc(
+        doc(firestore, 'users', uid),
+        stripUndefinedDeep({
+          email: profile.email,
+          firstName: profile.firstName,
+          lastName: profile.lastName,
+          phone: profile.phone,
+          updatedAt: nowIso,
+          deviceId,
+        }),
+        { merge: true },
+      );
+    }
     tracker.lastCoreHash = coreHash;
   }
 
@@ -702,6 +773,7 @@ export async function initializeAndSubscribeCloudSync(params: {
     await clearAllFinancialData(db);
     await writeLocalConnections(db, []);
     await saveRecurringRules(db, []);
+    await saveMerchantRules(db, []);
     await setSetting(db, OPEN_FINANCE_CARD_LIMITS_KEY, '{}');
   }
   await setSetting(db, SYNC_OWNER_UID_KEY, uid);

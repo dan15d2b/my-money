@@ -152,6 +152,46 @@ export async function setTransactionPaid(
   ]);
 }
 
+export async function setTransactionCategory(
+  db: DatabaseAdapter,
+  id: string,
+  categoryId: string | null,
+  isEssential?: boolean,
+): Promise<void> {
+  if (typeof isEssential === 'boolean') {
+    await db.run(
+      'UPDATE transactions SET category_id = ?, is_essential = ? WHERE id = ?',
+      [categoryId, isEssential ? 1 : 0, id],
+    );
+    return;
+  }
+  await db.run('UPDATE transactions SET category_id = ? WHERE id = ?', [
+    categoryId,
+    id,
+  ]);
+}
+
+export async function setTransactionsCategoryBatch(
+  db: DatabaseAdapter,
+  ids: readonly string[],
+  categoryId: string | null,
+  isEssential?: boolean,
+): Promise<void> {
+  if (ids.length === 0) return;
+  const statements: SqlStatement[] = ids.map((id) =>
+    typeof isEssential === 'boolean'
+      ? {
+          sql: 'UPDATE transactions SET category_id = ?, is_essential = ? WHERE id = ?',
+          params: [categoryId, isEssential ? 1 : 0, id],
+        }
+      : {
+          sql: 'UPDATE transactions SET category_id = ? WHERE id = ?',
+          params: [categoryId, id],
+        },
+  );
+  await db.executeBatch(statements);
+}
+
 export async function deleteTransaction(
   db: DatabaseAdapter,
   id: string,

@@ -48,6 +48,8 @@ import {
   seedDemoData,
   type DatabaseStats,
 } from '../../database/seed';
+import { BankNotificationsSection } from './BankNotificationsSection';
+import { MerchantRulesSection } from './MerchantRulesSection';
 import { SecurityBackupSection } from './SecurityBackupSection';
 
 interface SettingsModalProps {
@@ -633,6 +635,12 @@ export function SettingsModal({
               aria-hidden="true"
             />
           </button>
+
+          {/* 3.5 Notificações Bancárias em Tempo Real (Android) */}
+          <BankNotificationsSection />
+
+          {/* 3.6 Central de Regras Aprendidas (Estabelecimentos & Apelidos) */}
+          <MerchantRulesSection />
 
           {/* 4. Assinatura & Plano */}
           <div className="card-surface flex flex-col gap-3 rounded-2xl p-4">

@@ -27,13 +27,27 @@ import { useDatabase } from '../../context/DatabaseContext';
 import { usePrivacy } from '../../context/PrivacyContext';
 import { useTheme, type AccentPreset } from '../../context/ThemeContext';
 import { computeCategoryExpenseBreakdown } from '../../core/autoCategorizer';
+import { addCents, formatCents } from '../../core/currency';
+import {
+  readMerchantRules,
+  type MerchantCategoryRule,
+} from '../../core/merchantRules';
 import {
   addMonthsToYearMonth,
   computeMonthlyFinanceSummary,
+  computeRealFreeBalanceCents,
   formatIsoDate,
   formatYearMonth,
 } from '../../core/financeEngine';
 import { computeMonthlyInsights } from '../../core/insights';
+import type { SyncedBankCardLimit } from '../../core/invoicePayment';
+import { readBankCardLimitsMap } from '../../core/openFinanceSync';
+import {
+  listRecurringRules,
+  readRecurringManualStatuses,
+  resolveMonthlyRecurringOccurrences,
+  type RecurringRule,
+} from '../../core/recurringSchedules';
 import {
   getSetting,
   listAccounts,
@@ -50,12 +64,14 @@ import type {
   Transaction,
 } from '../../types/finance';
 import type { TabId } from '../../types/navigation';
+import type { ExtractPresetFilter } from '../transactions/ExtractTab';
 import {
   DEFAULT_WIDGET_PREFS,
   DashboardCustomizerModal,
   type DashboardWidgetPrefs,
 } from './DashboardCustomizerModal';
 import { InsightsCard } from './InsightsCard';
+import { MonthComparisonCard } from './MonthComparisonCard';
 import { MonthSelector } from './MonthSelector';
 import { PendingAlertCard } from './PendingAlertCard';
 
@@ -63,6 +79,7 @@ interface DashboardTabProps {
   onNavigate: (tab: TabId) => void;
   onOpenAccounts: () => void;
   onOpenFixedBills?: () => void;
+  onOpenExtractFilter?: (preset: ExtractPresetFilter) => void;
 }
 
 const KEY_WIDGET_PREFS = 'dashboard_widgets_v1';
@@ -106,6 +123,7 @@ export function DashboardTab({
   onNavigate,
   onOpenAccounts,
   onOpenFixedBills,
+  onOpenExtractFilter,
 }: DashboardTabProps) {
   const { db, isReady, revision, notifyDataChanged } = useDatabase();
   const { isHidden, togglePrivacy } = usePrivacy();
@@ -125,6 +143,14 @@ export function DashboardTab({
   const [cards, setCards] = useState<CreditCard[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [merchantRules, setMerchantRules] = useState<MerchantCategoryRule[]>([]);
+  const [bankCardLimits, setBankCardLimits] = useState<
+    Record<string, SyncedBankCardLimit>
+  >({});
+  const [recurringRules, setRecurringRules] = useState<RecurringRule[]>([]);
+  const [recurringManualStatuses, setRecurringManualStatuses] = useState<
+    Record<string, boolean>
+  >({});
   const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
 
   const [widgetPrefs, setWidgetPrefs] =
@@ -142,15 +168,35 @@ export function DashboardTab({
       listCategories(db),
       listTransactions(db),
       getSetting(db, KEY_WIDGET_PREFS),
-    ]).then(([accs, crds, cats, txs, rawPrefs]) => {
-      if (cancelled) return;
-      setAccounts(accs);
-      setCards(crds);
-      setCategories(cats);
-      setTransactions(txs);
-      setWidgetPrefs(parseWidgetPrefs(rawPrefs));
-      setHasLoadedOnce(true);
-    });
+      readMerchantRules(db),
+      readBankCardLimitsMap(db),
+      listRecurringRules(db),
+      readRecurringManualStatuses(db),
+    ]).then(
+      ([
+        accs,
+        crds,
+        cats,
+        txs,
+        rawPrefs,
+        rules,
+        cardLimits,
+        recRules,
+        recStatuses,
+      ]) => {
+        if (cancelled) return;
+        setAccounts(accs);
+        setCards(crds);
+        setCategories(cats);
+        setTransactions(txs);
+        setWidgetPrefs(parseWidgetPrefs(rawPrefs));
+        setMerchantRules(rules);
+        setBankCardLimits(cardLimits);
+        setRecurringRules(recRules);
+        setRecurringManualStatuses(recStatuses);
+        setHasLoadedOnce(true);
+      },
+    );
 
     return () => {
       cancelled = true;
@@ -162,17 +208,56 @@ export function DashboardTab({
   const isCurrentMonth =
     selectedYM.year === currentYear && selectedYM.month === currentMonth;
 
-  const summary = useMemo(
+  const baseSummary = useMemo(
     () =>
       computeMonthlyFinanceSummary({
         accounts,
         creditCards: cards,
         transactions,
+        bankCardLimits,
         yearMonth,
         today: todayIso,
       }),
-    [accounts, cards, transactions, yearMonth, todayIso],
+    [accounts, cards, transactions, bankCardLimits, yearMonth, todayIso],
   );
+
+  // Soma também as Contas Fixas pendentes cadastradas na aba "Contas Fixas" (regras recorrentes)
+  const recurringFixedPendingCents = useMemo(() => {
+    const expenseRules = recurringRules.filter((r) => r.active && r.kind === 'expense');
+    if (expenseRules.length === 0) return 0;
+    const occs = resolveMonthlyRecurringOccurrences({
+      rules: expenseRules,
+      transactions,
+      yearMonth,
+      todayIso,
+      manualConfirmedKeys: recurringManualStatuses,
+    });
+    return occs
+      .filter((o) => o.status !== 'confirmed_bank' && o.status !== 'confirmed_manual')
+      .reduce((sum, o) => addCents(sum, o.rule.amountCents), 0);
+  }, [recurringManualStatuses, recurringRules, todayIso, transactions, yearMonth]);
+
+  const summary = useMemo(() => {
+    const totalFixedPendingCents = addCents(
+      baseSummary.fixedPendingCents,
+      recurringFixedPendingCents,
+    );
+    const totalExpensePendingCents = addCents(
+      baseSummary.expensePendingCents,
+      recurringFixedPendingCents,
+    );
+    const realFreeBalanceCents = computeRealFreeBalanceCents({
+      accountsRealBalanceCents: baseSummary.currentBalanceCents,
+      pendingFixedExpensesCents: totalFixedPendingCents,
+      openCardInvoicesCents: baseSummary.currentInvoiceTotalCents,
+    });
+    return {
+      ...baseSummary,
+      fixedPendingCents: totalFixedPendingCents,
+      expensePendingCents: totalExpensePendingCents,
+      realFreeBalanceCents,
+    };
+  }, [baseSummary, recurringFixedPendingCents]);
 
   const insights = useMemo(
     () =>
@@ -191,8 +276,27 @@ export function DashboardTab({
         categories,
         transactions,
         yearMonth,
+        merchantRules,
       }),
-    [categories, transactions, yearMonth],
+    [categories, transactions, yearMonth, merchantRules],
+  );
+
+  const prevYM = useMemo(
+    () => addMonthsToYearMonth(selectedYM.year, selectedYM.month, -1),
+    [selectedYM.month, selectedYM.year],
+  );
+  const prevYearMonth = formatYearMonth(prevYM.year, prevYM.month);
+  const prevMonthLabel = `${MONTH_FULL_PT[prevYM.month - 1] ?? ''}`;
+
+  const prevCategoryBreakdown = useMemo(
+    () =>
+      computeCategoryExpenseBreakdown({
+        categories,
+        transactions,
+        yearMonth: prevYearMonth,
+        merchantRules,
+      }),
+    [categories, transactions, prevYearMonth, merchantRules],
   );
 
   const handlePrevMonth = () => {
@@ -376,6 +480,21 @@ export function DashboardTab({
                 )}
               </button>
             </div>
+
+            {/* Fórmula explicativa transparente: por que o Livre difere do saldo em conta */}
+            {(summary.fixedPendingCents > 0 ||
+              summary.currentInvoiceTotalCents > 0) && (
+              <p className="mt-2 text-[11px] leading-snug text-muted">
+                {isHidden
+                  ? 'Em contas − Fixas pendentes − Fatura aberta = Livre'
+                  : `Em contas (${formatCents(summary.currentBalanceCents)}) − Fixas/Fatura (${formatCents(
+                      addCents(
+                        summary.fixedPendingCents,
+                        summary.currentInvoiceTotalCents,
+                      ),
+                    )}) = Livre`}
+              </p>
+            )}
 
             {/* Dois botões pílula principais (Sicoob) */}
             <div className="mt-4 grid grid-cols-2 gap-2.5">
@@ -593,12 +712,20 @@ export function DashboardTab({
               <div data-stagger-item className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <button
                   type="button"
-                  onClick={() => onNavigate('extrato')}
+                  onClick={() =>
+                    onOpenExtractFilter
+                      ? onOpenExtractFilter({
+                          type: 'income',
+                          status: 'all',
+                          yearMonth,
+                        })
+                      : onNavigate('extrato')
+                  }
                   className="card-surface flex min-h-[96px] flex-col justify-between rounded-3xl p-4 text-left transition-transform active:scale-[0.98]"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-medium text-muted">
-                      Receitas
+                      Receitas recebidas
                     </span>
                     <span
                       className="flex h-8 w-8 items-center justify-center rounded-full"
@@ -610,21 +737,42 @@ export function DashboardTab({
                       <ArrowDownLeft className="h-4 w-4" aria-hidden="true" />
                     </span>
                   </div>
-                  <CountUp
-                    cents={summary.incomeTotalCents}
-                    isBlurred={isHidden}
-                    className="display-money text-lg font-bold"
-                    style={{ color: 'var(--color-positive)' }}
-                  />
+                  <div>
+                    <CountUp
+                      cents={summary.incomePaidCents}
+                      isBlurred={isHidden}
+                      className="display-money text-lg font-bold"
+                      style={{ color: 'var(--color-positive)' }}
+                    />
+                    {summary.incomeTotalCents > summary.incomePaidCents && (
+                      <p className="mt-0.5 text-[10px] font-medium text-muted">
+                        +{' '}
+                        {isHidden
+                          ? '••••'
+                          : formatCents(
+                              summary.incomeTotalCents - summary.incomePaidCents,
+                            )}{' '}
+                        previsto
+                      </p>
+                    )}
+                  </div>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => onNavigate('extrato')}
+                  onClick={() =>
+                    onOpenExtractFilter
+                      ? onOpenExtractFilter({
+                          type: 'expense',
+                          status: 'paid',
+                          yearMonth,
+                        })
+                      : onNavigate('extrato')
+                  }
                   className="card-surface flex min-h-[96px] flex-col justify-between rounded-3xl p-4 text-left transition-transform active:scale-[0.98]"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-muted">Pagas</span>
+                    <span className="text-xs font-medium text-muted">Saídas pagas</span>
                     <span
                       className="flex h-8 w-8 items-center justify-center rounded-full"
                       style={{
@@ -645,7 +793,15 @@ export function DashboardTab({
 
                 <button
                   type="button"
-                  onClick={() => onNavigate('extrato')}
+                  onClick={() =>
+                    onOpenExtractFilter
+                      ? onOpenExtractFilter({
+                          type: 'all',
+                          status: 'pending',
+                          yearMonth,
+                        })
+                      : onNavigate('extrato')
+                  }
                   className="card-surface flex min-h-[96px] flex-col justify-between rounded-3xl p-4 text-left transition-transform active:scale-[0.98]"
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -737,6 +893,18 @@ export function DashboardTab({
                 )}
               </div>
             )}
+
+            {/* Comparativo automático com o mês anterior */}
+            <div data-stagger-item>
+              <MonthComparisonCard
+                currentTotalCents={categoryBreakdown.totalCents}
+                previousTotalCents={prevCategoryBreakdown.totalCents}
+                currentSlices={categoryBreakdown.slices}
+                previousSlices={prevCategoryBreakdown.slices}
+                previousMonthLabel={prevMonthLabel}
+                isHidden={isHidden}
+              />
+            </div>
 
             {/* Insights Automáticos */}
             {widgetPrefs.showInsights && (

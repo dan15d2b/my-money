@@ -13,11 +13,25 @@ export interface CardLimitSnapshot {
   usagePercent: number; // 0..100+
 }
 
+export interface SyncedBankCardBill {
+  dueDate: string; // YYYY-MM-DD
+  totalAmountCents: number;
+  paidAmountCents: number;
+  openCents: number;
+  isPaid: boolean;
+}
+
 export interface SyncedBankCardLimit {
   cardId: string;
   creditLimitCents: number;
   usedLimitCents: number;
   availableLimitCents: number;
+  /** Saldo atual da fatura em aberto reportado pelo banco (account.balance). */
+  currentBillCents?: number;
+  /** Data de vencimento da fatura atual reportada pelo banco (creditData.balanceDueDate). */
+  currentBillDueDate?: string;
+  /** Mapa oficial de faturas do banco por mês de vencimento (YYYY-MM), vindo de GET /bills. */
+  billsByMonth?: Record<string, SyncedBankCardBill>;
   syncedAt: string;
 }
 

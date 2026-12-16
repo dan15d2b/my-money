@@ -153,6 +153,7 @@ export function buildFinancialContextPrompt(
     accounts: input.accounts,
     creditCards: input.creditCards,
     transactions: input.transactions,
+    bankCardLimits,
     yearMonth: input.yearMonth,
     today: input.todayIso,
   });

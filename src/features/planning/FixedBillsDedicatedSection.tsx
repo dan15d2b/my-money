@@ -4,9 +4,11 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  Link2,
   Plus,
   ReceiptText,
   Trash2,
+  X,
 } from 'lucide-react';
 import checkCalmData from '../../assets/lottie/checkCalm.json';
 import { LottieBadge } from '../../components/motion/LottieBadge';
@@ -18,15 +20,21 @@ import {
   getYearMonthFromIsoDate,
 } from '../../core/financeEngine';
 import {
+  linkTransactionToRecurringRule,
   listRecurringRules,
   readRecurringManualStatuses,
   resolveMonthlyRecurringOccurrences,
   saveRecurringRules,
   setRecurringManualStatus,
+  unlinkTransactionFromRecurringRule,
   type MonthlyRecurringOccurrence,
   type RecurringRule,
 } from '../../core/recurringSchedules';
-import { deleteTransaction, setTransactionPaid } from '../../database/repositories';
+import {
+  deleteTransaction,
+  setTransactionPaid,
+  upsertTransaction,
+} from '../../database/repositories';
 import type { Account, Category, Transaction } from '../../types/finance';
 
 interface FixedBillsDedicatedSectionProps {
@@ -60,6 +68,7 @@ export function FixedBillsDedicatedSection({
   const [categoryId, setCategoryId] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [toastText, setToastText] = useState<string | null>(null);
+  const [linkingRuleId, setLinkingRuleId] = useState<string | null>(null);
 
   const expenseCategories = useMemo(
     () => categories.filter((c) => c.type === 'expense'),
@@ -107,6 +116,58 @@ export function FixedBillsDedicatedSection({
     () => allRules.filter((r) => r.kind === 'expense' && r.active),
     [allRules],
   );
+
+  // Saídas bancárias recentes disponíveis para vínculo manual direto com qualquer conta fixa
+  // (inclui saídas pagas mesmo antes do mês previsto)
+  const bankOutflowCandidates = useMemo(
+    () =>
+      transactions
+        .filter((tx) => tx.type === 'expense' && tx.isPaid && tx.amountCents > 0)
+        .sort((a, b) =>
+          getEffectiveTransactionDate(b).localeCompare(
+            getEffectiveTransactionDate(a),
+          ),
+        )
+        .slice(0, 20),
+    [transactions],
+  );
+
+  const handleLinkRuleToBankTx = async (
+    rule: RecurringRule,
+    tx: Transaction,
+  ) => {
+    const nextRules = await linkTransactionToRecurringRule(
+      db,
+      rule.id,
+      yearMonth,
+      tx.id,
+    );
+    await upsertTransaction(db, {
+      ...tx,
+      categoryId: tx.categoryId ?? rule.categoryId,
+      isFixed: true,
+      isPaid: true,
+    });
+    setAllRules(nextRules);
+    setLinkingRuleId(null);
+    notifyDataChanged();
+    const msg = `"${rule.title}" vinculada ao pagamento "${tx.description}"!`;
+    setToastText(msg);
+    window.setTimeout(() => {
+      setToastText((curr) => (curr === msg ? null : curr));
+    }, 3400);
+  };
+
+  const handleUnlinkRule = async (txId: string, titleLabel: string) => {
+    const nextRules = await unlinkTransactionFromRecurringRule(db, txId);
+    setAllRules(nextRules);
+    notifyDataChanged();
+    const msg = `Vínculo bancário de "${titleLabel}" removido.`;
+    setToastText(msg);
+    window.setTimeout(() => {
+      setToastText((curr) => (curr === msg ? null : curr));
+    }, 2600);
+  };
 
   const occurrences = useMemo(
     () =>
@@ -493,10 +554,13 @@ export function FixedBillsDedicatedSection({
                   ? categoryNameMap.get(occ.rule.categoryId)
                   : null;
 
+                const isLinkingThis = linkingRuleId === occ.rule.id;
+                const manuallyLinkedTxId = occ.rule.linkedTxByMonth?.[yearMonth];
+
                 return (
                   <li
                     key={occ.rule.id}
-                    className="flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5"
+                    className="flex flex-col gap-2 rounded-xl border px-3 py-2.5"
                     style={{
                       backgroundColor: 'var(--color-bg-app)',
                       borderColor:
@@ -507,112 +571,214 @@ export function FixedBillsDedicatedSection({
                             : 'var(--color-border-subtle)',
                     }}
                   >
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleOccurrence(occ)}
-                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                    >
-                      <span
-                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border"
-                        style={
-                          isDone
-                            ? {
-                                backgroundColor: 'var(--color-positive)',
-                                borderColor: 'var(--color-positive)',
-                                color: '#FFFFFF',
-                              }
-                            : {
-                                backgroundColor: 'var(--color-bg-surface)',
-                                borderColor: 'var(--color-border-strong)',
-                                color: 'transparent',
-                              }
-                        }
-                      >
-                        {isDone ? (
-                          <Check className="h-4 w-4" strokeWidth={3} />
-                        ) : (
-                          <Circle className="h-3 w-3" />
-                        )}
-                      </span>
-
-                      <div className="min-w-0">
-                        <p
-                          className={`truncate text-xs font-bold ${
-                            isDone ? 'text-muted line-through' : 'text-ink'
-                          }`}
-                        >
-                          {occ.rule.title}
-                        </p>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-muted">
-                          <span>Todo dia {String(occ.day).padStart(2, '0')}</span>
-                          {catName && <span>· {catName}</span>}
-                          {accName && (
-                            <span className="inline-flex items-center gap-0.5">
-                              · <Building2 className="h-2.5 w-2.5" /> {accName}
-                            </span>
-                          )}
-                          {occ.status === 'confirmed_bank' ? (
-                            <span
-                              className="inline-flex items-center gap-0.5 font-semibold"
-                              style={{ color: 'var(--color-positive)' }}
-                            >
-                              · <CheckCircle2 className="h-2.5 w-2.5" /> Paga no
-                              banco
-                            </span>
-                          ) : occ.status === 'confirmed_manual' ? (
-                            <span
-                              className="font-semibold"
-                              style={{ color: 'var(--color-positive)' }}
-                            >
-                              · Paga
-                            </span>
-                          ) : occ.status === 'overdue' ? (
-                            <span
-                              className="font-semibold"
-                              style={{ color: 'var(--color-negative)' }}
-                            >
-                              · Vencida
-                            </span>
-                          ) : occ.status === 'due_today' ? (
-                            <span
-                              className="font-semibold"
-                              style={{ color: 'var(--color-warning)' }}
-                            >
-                              · Vence hoje
-                            </span>
-                          ) : (
-                            <span>· A vencer</span>
-                          )}
-                        </div>
-                      </div>
-                    </button>
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <span
-                        className={`tabular-money text-xs font-bold ${
-                          isHidden ? 'select-none blur-sm' : ''
-                        }`}
-                        style={{
-                          color: isDone
-                            ? 'var(--color-positive)'
-                            : 'var(--color-text-primary)',
-                        }}
-                      >
-                        {formatCents(
-                          occ.matchedBankTransaction?.amountCents ??
-                            occ.rule.amountCents,
-                        )}
-                      </span>
-
+                    <div className="flex items-center justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => void handleDeleteRule(occ.rule.id)}
-                        aria-label={`Remover conta fixa ${occ.rule.title}`}
-                        className="flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:text-ink"
+                        onClick={() => void handleToggleOccurrence(occ)}
+                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                       >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border"
+                          style={
+                            isDone
+                              ? {
+                                  backgroundColor: 'var(--color-positive)',
+                                  borderColor: 'var(--color-positive)',
+                                  color: '#FFFFFF',
+                                }
+                              : {
+                                  backgroundColor: 'var(--color-bg-surface)',
+                                  borderColor: 'var(--color-border-strong)',
+                                  color: 'transparent',
+                                }
+                          }
+                        >
+                          {isDone ? (
+                            <Check className="h-4 w-4" strokeWidth={3} />
+                          ) : (
+                            <Circle className="h-3 w-3" />
+                          )}
+                        </span>
+
+                        <div className="min-w-0">
+                          <p
+                            className={`truncate text-xs font-bold ${
+                              isDone ? 'text-muted line-through' : 'text-ink'
+                            }`}
+                          >
+                            {occ.rule.title}
+                          </p>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-muted">
+                            <span>Todo dia {String(occ.day).padStart(2, '0')}</span>
+                            {catName && <span>· {catName}</span>}
+                            {accName && (
+                              <span className="inline-flex items-center gap-0.5">
+                                · <Building2 className="h-2.5 w-2.5" /> {accName}
+                              </span>
+                            )}
+                            {occ.status === 'confirmed_bank' ? (
+                              <span
+                                className="inline-flex items-center gap-0.5 font-semibold"
+                                style={{ color: 'var(--color-positive)' }}
+                              >
+                                · <CheckCircle2 className="h-2.5 w-2.5" /> Paga no
+                                banco
+                              </span>
+                            ) : occ.status === 'confirmed_manual' ? (
+                              <span
+                                className="font-semibold"
+                                style={{ color: 'var(--color-positive)' }}
+                              >
+                                · Paga
+                              </span>
+                            ) : occ.status === 'overdue' ? (
+                              <span
+                                className="font-semibold"
+                                style={{ color: 'var(--color-negative)' }}
+                              >
+                                · Vencida
+                              </span>
+                            ) : occ.status === 'due_today' ? (
+                              <span
+                                className="font-semibold"
+                                style={{ color: 'var(--color-warning)' }}
+                              >
+                                · Vence hoje
+                              </span>
+                            ) : (
+                              <span>· A vencer</span>
+                            )}
+                          </div>
+                        </div>
                       </button>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <span
+                          className={`tabular-money text-xs font-bold ${
+                            isHidden ? 'select-none blur-sm' : ''
+                          }`}
+                          style={{
+                            color: isDone
+                              ? 'var(--color-positive)'
+                              : 'var(--color-text-primary)',
+                          }}
+                        >
+                          {formatCents(
+                            occ.matchedBankTransaction?.amountCents ??
+                              occ.rule.amountCents,
+                          )}
+                        </span>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setLinkingRuleId((prev) =>
+                              prev === occ.rule.id ? null : occ.rule.id,
+                            )
+                          }
+                          title="Vincular a uma saída do banco"
+                          aria-label={`Vincular ${occ.rule.title} a um lançamento do banco`}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg transition-colors"
+                          style={
+                            isLinkingThis || manuallyLinkedTxId
+                              ? {
+                                  backgroundColor: 'var(--color-brand-soft)',
+                                  color: 'var(--color-brand)',
+                                }
+                              : { color: 'var(--color-text-secondary)' }
+                          }
+                        >
+                          <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteRule(occ.rule.id)}
+                          aria-label={`Remover conta fixa ${occ.rule.title}`}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:text-ink"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
                     </div>
+
+                    {isLinkingThis && (
+                      <div
+                        className="flex flex-col gap-1.5 rounded-xl border p-2.5"
+                        style={{
+                          backgroundColor: 'var(--color-bg-surface)',
+                          borderColor: 'var(--color-brand)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-ink">
+                            Escolha o pagamento no extrato para vincular:
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setLinkingRuleId(null)}
+                            aria-label="Fechar seletor"
+                            className="text-muted"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        {manuallyLinkedTxId && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleUnlinkRule(
+                                manuallyLinkedTxId,
+                                occ.rule.title,
+                              )
+                            }
+                            className="self-start rounded-full px-2.5 py-1 text-[10px] font-bold"
+                            style={{
+                              backgroundColor: 'var(--color-negative-soft)',
+                              color: 'var(--color-negative)',
+                            }}
+                          >
+                            Remover vínculo atual
+                          </button>
+                        )}
+
+                        {bankOutflowCandidates.length === 0 ? (
+                          <p className="text-[11px] text-muted">
+                            Nenhuma saída bancária paga encontrada ainda no extrato.
+                          </p>
+                        ) : (
+                          <div className="flex max-h-40 flex-col gap-1 overflow-y-auto">
+                            {bankOutflowCandidates.map((tx) => (
+                              <button
+                                key={tx.id}
+                                type="button"
+                                onClick={() =>
+                                  void handleLinkRuleToBankTx(occ.rule, tx)
+                                }
+                                className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] transition-colors hover:opacity-90"
+                                style={{ backgroundColor: 'var(--color-bg-app)' }}
+                              >
+                                <div className="min-w-0">
+                                  <p className="truncate font-semibold text-ink">
+                                    {tx.description}
+                                  </p>
+                                  <p className="text-[10px] text-muted">
+                                    {getEffectiveTransactionDate(tx)
+                                      .split('-')
+                                      .reverse()
+                                      .join('/')}
+                                  </p>
+                                </div>
+                                <span className="tabular-money shrink-0 font-bold text-ink">
+                                  {formatCents(tx.amountCents)}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </li>
                 );
               })}

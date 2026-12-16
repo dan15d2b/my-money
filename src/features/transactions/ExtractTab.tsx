@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Calendar, Filter, Plus, RefreshCw, Search, X } from 'lucide-react';
+import { Calendar, Filter, Plus, RefreshCw, Search, Tag, X } from 'lucide-react';
 import checkCalmData from '../../assets/lottie/checkCalm.json';
 import { LottieBadge } from '../../components/motion/LottieBadge';
 import { useDatabase } from '../../context/DatabaseContext';
@@ -13,10 +13,20 @@ import {
   getYearMonthFromIsoDate,
 } from '../../core/financeEngine';
 import {
+  formatTransactionDisplayName,
+  readMerchantRules,
+  type MerchantCategoryRule,
+} from '../../core/merchantRules';
+import {
   readOpenFinanceConnections,
   syncPluggyItemIntoDatabase,
   type OpenFinanceConnectionRecord,
 } from '../../core/openFinanceSync';
+import {
+  findLinkedRuleForTransaction,
+  listRecurringRules,
+  type RecurringRule,
+} from '../../core/recurringSchedules';
 import {
   deleteTransaction,
   listAccounts,
@@ -32,16 +42,30 @@ import type {
   Transaction,
 } from '../../types/finance';
 import { MonthSelector } from '../dashboard/MonthSelector';
+import { CategorizeTransactionModal } from './CategorizeTransactionModal';
+import { LinkBankTransactionModal } from './LinkBankTransactionModal';
 import { TransactionRow } from './TransactionRow';
 
 type StatusFilter = 'all' | 'pending' | 'paid';
 type TypeFilter = 'all' | 'income' | 'expense' | 'card_expense';
 
-interface ExtractTabProps {
-  onOpenQuickAdd: () => void;
+export interface ExtractPresetFilter {
+  type?: TypeFilter;
+  status?: StatusFilter;
+  yearMonth?: string;
 }
 
-export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
+interface ExtractTabProps {
+  onOpenQuickAdd: () => void;
+  presetFilter?: ExtractPresetFilter | null;
+  presetNonce?: number;
+}
+
+export function ExtractTab({
+  onOpenQuickAdd,
+  presetFilter,
+  presetNonce = 0,
+}: ExtractTabProps) {
   const { db, isReady, revision, notifyDataChanged } = useDatabase();
   const { isHidden } = usePrivacy();
 
@@ -61,6 +85,8 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
   const [cards, setCards] = useState<CreditCard[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [recurringRules, setRecurringRules] = useState<RecurringRule[]>([]);
+  const [merchantRules, setMerchantRules] = useState<MerchantCategoryRule[]>([]);
   const [bankConnections, setBankConnections] = useState<
     OpenFinanceConnectionRecord[]
   >([]);
@@ -74,6 +100,28 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
 
   const [paidToast, setPaidToast] = useState<string | null>(null);
+  const [categorizingTx, setCategorizingTx] = useState<Transaction | null>(null);
+  const [linkingTx, setLinkingTx] = useState<Transaction | null>(null);
+
+  useEffect(() => {
+    if (!presetFilter || presetNonce === 0) return;
+    if (presetFilter.type) setTypeFilter(presetFilter.type);
+    if (presetFilter.status) setStatusFilter(presetFilter.status);
+    if (presetFilter.yearMonth) {
+      const m = /^(\d{4})-(\d{2})$/.exec(presetFilter.yearMonth);
+      if (m) {
+        hasUserPickedMonthRef.current = true;
+        setShowAllMonths(false);
+        setSelectedYM({
+          year: Number.parseInt(m[1], 10),
+          month: Number.parseInt(m[2], 10),
+        });
+      }
+    }
+    if (presetFilter.type && presetFilter.type !== 'all') {
+      setShowAdvancedFilters(true);
+    }
+  }, [presetFilter, presetNonce]);
 
   useEffect(() => {
     if (!isReady) return;
@@ -85,13 +133,17 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
       listCategories(db),
       listTransactions(db),
       readOpenFinanceConnections(db),
-    ]).then(([accs, crds, cats, txs, conns]) => {
+      listRecurringRules(db),
+      readMerchantRules(db),
+    ]).then(([accs, crds, cats, txs, conns, rules, mRules]) => {
       if (cancelled) return;
       setAccounts(accs);
       setCards(crds);
       setCategories(cats);
       setTransactions(txs);
       setBankConnections(conns);
+      setRecurringRules(rules);
+      setMerchantRules(mRules);
 
       // Se o mês atual ainda não tem lançamentos mas existem movimentações em outro mês
       // (ex: extrato importado ou data do sistema diferente), salta automaticamente para o mês mais recente com dados.
@@ -138,6 +190,25 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
     () => new Map(categories.map((c) => [c.id, c.name])),
     [categories],
   );
+  const categoryColorMap = useMemo(
+    () => new Map(categories.map((c) => [c.id, c.color])),
+    [categories],
+  );
+
+  const uncategorizedCountInPeriod = useMemo(() => {
+    let count = 0;
+    for (const tx of transactions) {
+      if (tx.type === 'transfer') continue;
+      if (!showAllMonths) {
+        const effDate = getEffectiveTransactionDate(tx);
+        if (getYearMonthFromIsoDate(effDate) !== yearMonth) continue;
+      }
+      if (!tx.categoryId || !categoryMap.has(tx.categoryId)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [categoryMap, showAllMonths, transactions, yearMonth]);
 
   const filteredTransactions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -163,7 +234,10 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
           if (tx.cardId !== cardId) return false;
         }
 
-        if (categoryFilter !== 'all' && tx.categoryId !== categoryFilter) {
+        if (categoryFilter === '__uncategorized__') {
+          if (tx.type === 'transfer') return false;
+          if (tx.categoryId && categoryMap.has(tx.categoryId)) return false;
+        } else if (categoryFilter !== 'all' && tx.categoryId !== categoryFilter) {
           return false;
         }
 
@@ -484,6 +558,55 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
         })}
       </div>
 
+      {/* Atalho rápido para categorizar lançamentos sem categoria (ex.: maquininha/Pix com nome de pessoa) */}
+      {(uncategorizedCountInPeriod > 0 ||
+        categoryFilter === '__uncategorized__') && (
+        <button
+          type="button"
+          onClick={() =>
+            setCategoryFilter((prev) =>
+              prev === '__uncategorized__' ? 'all' : '__uncategorized__',
+            )
+          }
+          className="flex min-h-11 items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 text-left transition-all active:scale-[0.99]"
+          style={
+            categoryFilter === '__uncategorized__'
+              ? {
+                  backgroundColor: 'var(--color-warning-soft)',
+                  borderColor: 'var(--color-warning)',
+                  color: 'var(--color-warning)',
+                }
+              : {
+                  backgroundColor: 'var(--color-bg-surface)',
+                  borderColor: 'var(--color-warning)',
+                  color: 'var(--color-text-primary)',
+                }
+          }
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <Tag
+              className="h-4 w-4 shrink-0"
+              style={{ color: 'var(--color-warning)' }}
+              aria-hidden="true"
+            />
+            <span className="truncate text-xs font-semibold">
+              {categoryFilter === '__uncategorized__'
+                ? `Mostrando ${uncategorizedCountInPeriod} lançamento(s) sem categoria`
+                : `${uncategorizedCountInPeriod} lançamento(s) sem categoria — toque para categorizar`}
+            </span>
+          </div>
+          <span
+            className="shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-bold"
+            style={{
+              backgroundColor: 'var(--color-warning-soft)',
+              color: 'var(--color-warning)',
+            }}
+          >
+            {categoryFilter === '__uncategorized__' ? 'Ver todos' : 'Filtrar'}
+          </span>
+        </button>
+      )}
+
       {/* Painel de Filtros Avançados (Tipo, Conta/Cartão, Categoria) */}
       {showAdvancedFilters && (
         <div className="card-surface flex flex-col gap-3 rounded-2xl p-3.5">
@@ -579,6 +702,7 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
                 }}
               >
                 <option value="all">Todas</option>
+                <option value="__uncategorized__">Sem categoria (Indefinido)</option>
                 {categories.map((cat) => (
                   <option key={cat.id} value={cat.id}>
                     {cat.name}
@@ -710,6 +834,18 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
               const categoryName = tx.categoryId
                 ? (categoryMap.get(tx.categoryId) ?? 'Indefinido')
                 : 'Indefinido';
+              const categoryColor = tx.categoryId
+                ? (categoryColorMap.get(tx.categoryId) ?? null)
+                : null;
+              const linkedRule = findLinkedRuleForTransaction(
+                recurringRules,
+                tx.id,
+              );
+              const linkedRuleLabel = linkedRule
+                ? `${linkedRule.rule.title} (${linkedRule.yearMonth.slice(5, 7)}/${linkedRule.yearMonth.slice(2, 4)})`
+                : null;
+              const { displayTitle, originalDescription } =
+                formatTransactionDisplayName(tx, merchantRules);
 
               return (
                 <div
@@ -718,11 +854,17 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
                 >
                   <TransactionRow
                     transaction={tx}
+                    displayTitle={displayTitle}
+                    originalDescription={originalDescription}
                     sourceName={sourceName}
                     categoryName={categoryName}
+                    categoryColor={categoryColor}
+                    linkedRuleLabel={linkedRuleLabel}
                     todayIso={todayIso}
                     isHidden={isHidden}
                     onTogglePaid={handleTogglePaid}
+                    onCategorize={(item) => setCategorizingTx(item)}
+                    onLinkToBill={(item) => setLinkingTx(item)}
                     onDelete={handleDelete}
                   />
                 </div>
@@ -731,6 +873,33 @@ export function ExtractTab({ onOpenQuickAdd }: ExtractTabProps) {
           </div>
         </div>
       )}
+      <CategorizeTransactionModal
+        transaction={categorizingTx}
+        categories={categories}
+        allTransactions={transactions}
+        onClose={() => setCategorizingTx(null)}
+        onSaved={(msg) => {
+          setPaidToast(msg);
+          window.setTimeout(() => {
+            setPaidToast((current) => (current === msg ? null : current));
+          }, 3600);
+        }}
+      />
+
+      <LinkBankTransactionModal
+        transaction={linkingTx}
+        recurringRules={recurringRules}
+        allTransactions={transactions}
+        cards={cards}
+        categories={categories}
+        onClose={() => setLinkingTx(null)}
+        onLinked={(msg) => {
+          setPaidToast(msg);
+          window.setTimeout(() => {
+            setPaidToast((current) => (current === msg ? null : current));
+          }, 3800);
+        }}
+      />
     </section>
   );
 }

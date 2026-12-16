@@ -28,11 +28,13 @@ rules_version = '2';
 //      - goals: map | list | null (optional, <= 200 entries)
 //      - openFinanceConnections: map | list | null (optional, <= 100 entries)
 //      - recurringRules: map | list | null (optional, <= 200 entries — monthly recurring bills & income schedules)
+//      - merchantRules: map | list | null (optional, <= 300 entries — learned merchant-to-category rules keyed by rule ID)
 //      - deletedAccountIds: map | list | null (optional, <= 500 entries)
 //      - deletedCardIds: map | list | null (optional, <= 500 entries)
 //      - deletedCategoryIds: map | list | null (optional, <= 1000 entries)
 //      - deletedGoalIds: map | list | null (optional, <= 500 entries)
 //      - deletedRecurringRuleIds: map | list | null (optional, <= 500 entries — tombstones for deleted recurring rules)
+//      - deletedMerchantRuleIds: map | list | null (optional, <= 500 entries — tombstones for deleted merchant rules)
 //      - cardBankLimits: map | null (optional, <= 100 entries — bank-reported card limits keyed by cardId)
 //      - profile: map | null (optional, <= 30 entries; if uid present, must equal userId)
 //      - updatedAt: timestamp | int | float | string (required, >= 0 if numeric, 1..64 chars if string)
@@ -202,11 +204,13 @@ service cloud.firestore {
           'goals',
           'openFinanceConnections',
           'recurringRules',
+          'merchantRules',
           'deletedAccountIds',
           'deletedCardIds',
           'deletedCategoryIds',
           'deletedGoalIds',
           'deletedRecurringRuleIds',
+          'deletedMerchantRuleIds',
           'cardBankLimits',
           'profile',
           'updatedAt',
@@ -223,11 +227,13 @@ service cloud.firestore {
         isValidOptionalCollectionPayload(data, 'goals', 200) &&
         isValidOptionalCollectionPayload(data, 'openFinanceConnections', 100) &&
         isValidOptionalCollectionPayload(data, 'recurringRules', 200) &&
+        isValidOptionalCollectionPayload(data, 'merchantRules', 300) &&
         isValidOptionalCollectionPayload(data, 'deletedAccountIds', 500) &&
         isValidOptionalCollectionPayload(data, 'deletedCardIds', 500) &&
         isValidOptionalCollectionPayload(data, 'deletedCategoryIds', 1000) &&
         isValidOptionalCollectionPayload(data, 'deletedGoalIds', 500) &&
         isValidOptionalCollectionPayload(data, 'deletedRecurringRuleIds', 500) &&
+        isValidOptionalCollectionPayload(data, 'deletedMerchantRuleIds', 500) &&
         isValidOptionalMapPayload(data, 'cardBankLimits', 100) &&
         isValidOptionalProfileMap(data, userId);
     }

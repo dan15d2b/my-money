@@ -33,7 +33,7 @@ import {
   type UserProfile,
 } from '../core/userProfile';
 import { getSetting, setSetting } from '../database/repositories';
-import { doc, getDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 import {
   getFirebaseAuth,
   getFirebaseDb,
@@ -46,6 +46,48 @@ const ACTIVE_PROFILE_KEY = 'user_profile_active_v1';
 
 function uidProfileKey(uid: string): string {
   return `user_profile_uid_${uid}`;
+}
+
+function readLocalStorageProfile(uid: string): UserProfile | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(uidProfileKey(uid));
+    return parseProfileJson(raw);
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalStorageProfile(profile: UserProfile): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(uidProfileKey(profile.uid), JSON.stringify(profile));
+  } catch {
+    // Ignora storage indisponível (ex.: aba privada restrita)
+  }
+}
+
+async function saveProfileToCloud(next: UserProfile): Promise<void> {
+  if (!isUserProfileComplete(next) || !next.uid || next.uid === 'local_profile') {
+    return;
+  }
+  const firestore = getFirebaseDb();
+  if (!firestore) return;
+  try {
+    await setDoc(
+      doc(firestore, 'users', next.uid),
+      {
+        email: next.email,
+        firstName: next.firstName,
+        lastName: next.lastName,
+        phone: next.phone,
+        updatedAt: next.updatedAt,
+      },
+      { merge: true },
+    );
+  } catch {
+    // Offline ou erro transitório: será reenviado na próxima sincronização
+  }
 }
 
 export interface SignUpEmailInput {
@@ -111,6 +153,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const persistProfile = useCallback(
     async (next: UserProfile | null) => {
       setProfile(next);
+      if (next && isUserProfileComplete(next)) {
+        writeLocalStorageProfile(next);
+      }
       if (!isReady) return;
       if (next) {
         const serialized = JSON.stringify(next);
@@ -168,7 +213,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           const rawSaved = await getSetting(db, uidProfileKey(fbUser.uid));
           if (cancelled) return;
 
-          const saved = parseProfileJson(rawSaved);
+          const dbSaved = parseProfileJson(rawSaved);
+          const lsSaved = readLocalStorageProfile(fbUser.uid);
+          const saved = isUserProfileComplete(dbSaved)
+            ? dbSaved
+            : isUserProfileComplete(lsSaved)
+              ? lsSaved
+              : (dbSaved ?? lsSaved);
+          const hasCompleteLocal = isUserProfileComplete(saved);
           const isGoogle = fbUser.providerData.some(
             (p) => p.providerId === 'google.com',
           );
@@ -180,7 +232,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             lastName?: string;
             phone?: string;
           } | null = null;
-          if (!saved?.profileCompleted) {
+          let needsUserDocBackfill = false;
+          if (!hasCompleteLocal) {
             try {
               const firestore = getFirebaseDb();
               if (firestore) {
@@ -193,6 +246,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                   };
                   if (data.firstName && data.lastName && data.phone) {
                     cloudProfile = data;
+                  }
+                }
+                // Fallback: busca também em users/{uid}/sync/core caso o doc raiz não tenha o telefone
+                if (!cloudProfile) {
+                  const coreSnap = await getDoc(
+                    doc(firestore, 'users', fbUser.uid, 'sync', 'core'),
+                  );
+                  if (coreSnap.exists()) {
+                    const coreData = coreSnap.data() as {
+                      profile?: {
+                        firstName?: string;
+                        lastName?: string;
+                        phone?: string;
+                      };
+                    };
+                    const p = coreData.profile;
+                    if (p?.firstName && p?.lastName && p?.phone) {
+                      cloudProfile = p;
+                      needsUserDocBackfill = true;
+                    }
                   }
                 }
               }
@@ -216,18 +289,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             photoUrl: fbUser.photoURL || saved?.photoUrl || null,
             provider: isGoogle ? 'google' : 'password',
             emailVerified: isGoogle ? true : fbUser.emailVerified,
-            // Independente de entrar com Google ou e-mail, o cliente confirma seu nome/sobrenome/telefone
-            profileCompleted:
-              saved?.profileCompleted ?? Boolean(cloudProfile),
+            // Se já foi confirmado localmente ou restaurado da nuvem, não pede novamente
+            profileCompleted: Boolean(hasCompleteLocal || cloudProfile),
             updatedAt: saved?.updatedAt ?? new Date().toISOString(),
           };
 
-          if (cloudProfile && !saved?.profileCompleted) {
-            await setSetting(
-              db,
-              uidProfileKey(fbUser.uid),
-              JSON.stringify(merged),
-            );
+          if (isUserProfileComplete(merged)) {
+            writeLocalStorageProfile(merged);
+            if (!isUserProfileComplete(dbSaved)) {
+              const serialized = JSON.stringify(merged);
+              await setSetting(db, ACTIVE_PROFILE_KEY, serialized);
+              await setSetting(db, uidProfileKey(fbUser.uid), serialized);
+            }
+            if (needsUserDocBackfill || hasCompleteLocal) {
+              void saveProfileToCloud(merged);
+            }
           }
 
           setProfile(merged);
@@ -283,6 +359,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         };
 
         await persistProfile(nextProfile);
+        await saveProfileToCloud(nextProfile);
       } catch (err: unknown) {
         throw new Error(mapFirebaseErrorToPtBr(err));
       }
@@ -424,6 +501,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       };
 
       await persistProfile(next);
+      await saveProfileToCloud(next);
     },
     [profile, persistProfile],
   );

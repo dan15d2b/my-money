@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Transaction } from '../../types/finance';
 import {
+  findLinkedRuleForTransaction,
   resolveMonthlyRecurringOccurrences,
   type RecurringRule,
 } from '../recurringSchedules';
@@ -117,5 +118,40 @@ describe('recurringSchedules.ts — Calendário de Contas Fixas e Confirmação 
 
     expect(occurrences[0]?.dueDate).toBe('2026-02-28');
     expect(occurrences[0]?.day).toBe(28);
+  });
+
+  it('respeita vínculo manual explícito mesmo quando o pagamento/salário cai muitos dias antes (mês anterior) ou com valor diferente', () => {
+    const earlySalaryTx = makeBankTx({
+      id: 'tx_early_salary',
+      accountId: 'acc_sicoob',
+      amountCents: 310000, // valor bem diferente (ex.: adiantamento/desconto)
+      date: '2026-04-20', // caiu 15 dias antes do previsto (05/05)!
+      dueDate: '2026-04-20',
+      description: 'PIX RECEBIDO EMPRESA',
+    });
+
+    const linkedSalaryRule: RecurringRule = {
+      ...salaryRule,
+      linkedTxByMonth: {
+        '2026-05': 'tx_early_salary',
+      },
+    };
+
+    const occurrences = resolveMonthlyRecurringOccurrences({
+      rules: [linkedSalaryRule],
+      transactions: [earlySalaryTx],
+      yearMonth: '2026-05',
+      todayIso: '2026-05-02',
+    });
+
+    expect(occurrences[0]?.status).toBe('confirmed_bank');
+    expect(occurrences[0]?.matchedBankTransaction?.id).toBe('tx_early_salary');
+
+    const linkedInfo = findLinkedRuleForTransaction(
+      [linkedSalaryRule],
+      'tx_early_salary',
+    );
+    expect(linkedInfo?.rule.id).toBe('rec_salario');
+    expect(linkedInfo?.yearMonth).toBe('2026-05');
   });
 });

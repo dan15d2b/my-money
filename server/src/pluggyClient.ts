@@ -1,3 +1,12 @@
+export interface PluggyCreditCardBillPayload {
+  id: string;
+  dueDate: string; // YYYY-MM-DD ou ISO
+  billClosingDate?: string;
+  totalAmount: number;
+  minimumPaymentAmount?: number;
+  paidAmount?: number;
+}
+
 export interface PluggyAccountPayload {
   id: string;
   name: string;
@@ -16,7 +25,9 @@ export interface PluggyAccountPayload {
     availableCreditLimit?: number;
     balanceCloseDate?: string;
     balanceDueDate?: string;
+    minimumPayment?: number;
   };
+  bills?: PluggyCreditCardBillPayload[];
 }
 
 export interface PluggyTransactionPayload {
@@ -27,6 +38,12 @@ export interface PluggyTransactionPayload {
   type: 'CREDIT' | 'DEBIT';
   date: string; // YYYY-MM-DD ou ISO
   status?: 'POSTED' | 'PENDING';
+  creditCardMetadata?: {
+    billId?: string;
+    installmentNumber?: number;
+    totalInstallments?: number;
+    totalAmount?: number;
+  };
 }
 
 export interface PluggySyncResponse {
@@ -34,6 +51,7 @@ export interface PluggySyncResponse {
   itemId: string;
   institutionName: string;
   itemStatus?: string;
+  executionStatus?: string;
   lastUpdatedAt?: string;
   syncedAt: string;
   accounts: PluggyAccountPayload[];
@@ -256,6 +274,69 @@ interface RawPluggyTx {
   type: 'CREDIT' | 'DEBIT';
   date: string;
   status?: 'POSTED' | 'PENDING';
+  creditCardMetadata?: {
+    billId?: string | null;
+    installmentNumber?: number | null;
+    totalInstallments?: number | null;
+    totalAmount?: number | null;
+  } | null;
+}
+
+interface RawPluggyBill {
+  id: string;
+  dueDate: string;
+  billClosingDate?: string | null;
+  totalAmount?: number | null;
+  minimumPaymentAmount?: number | null;
+  payments?: Array<{ amount?: number | null }> | null;
+}
+
+async function fetchCardBills(
+  accountId: string,
+  headers: Record<string, string>,
+): Promise<PluggyCreditCardBillPayload[]> {
+  try {
+    const res = await fetch(
+      `${PLUGGY_API_BASE}/bills?accountId=${encodeURIComponent(accountId)}&pageSize=24`,
+      { headers },
+    );
+    if (!res.ok) return [];
+    const json = (await res.json()) as { results?: RawPluggyBill[] };
+    const rows = Array.isArray(json.results) ? json.results : [];
+    const bills: PluggyCreditCardBillPayload[] = [];
+    for (const row of rows) {
+      if (!row?.id || !row?.dueDate) continue;
+      const totalAmount =
+        typeof row.totalAmount === 'number' && Number.isFinite(row.totalAmount)
+          ? row.totalAmount
+          : 0;
+      const minimumPaymentAmount =
+        typeof row.minimumPaymentAmount === 'number' &&
+        Number.isFinite(row.minimumPaymentAmount)
+          ? row.minimumPaymentAmount
+          : undefined;
+      const paidAmount = Array.isArray(row.payments)
+        ? row.payments.reduce((sum, p) => {
+            const val =
+              typeof p?.amount === 'number' && Number.isFinite(p.amount)
+                ? Math.abs(p.amount)
+                : 0;
+            return sum + val;
+          }, 0)
+        : undefined;
+      bills.push({
+        id: row.id,
+        dueDate: row.dueDate,
+        billClosingDate: row.billClosingDate ?? undefined,
+        totalAmount,
+        minimumPaymentAmount,
+        paidAmount: paidAmount && paidAmount > 0 ? paidAmount : undefined,
+      });
+    }
+    return bills;
+  } catch {
+    return [];
+  }
 }
 
 async function fetchAccountTransactionsAllPages(
@@ -270,6 +351,32 @@ async function fetchAccountTransactionsAllPages(
     for (const tx of rows) {
       if (!tx?.id || seen.has(tx.id)) continue;
       seen.add(tx.id);
+      const rawMeta = tx.creditCardMetadata;
+      const creditCardMetadata =
+        rawMeta &&
+        (rawMeta.billId ||
+          rawMeta.installmentNumber ||
+          rawMeta.totalInstallments ||
+          rawMeta.totalAmount)
+          ? {
+              billId: rawMeta.billId ?? undefined,
+              installmentNumber:
+                typeof rawMeta.installmentNumber === 'number' &&
+                Number.isFinite(rawMeta.installmentNumber)
+                  ? rawMeta.installmentNumber
+                  : undefined,
+              totalInstallments:
+                typeof rawMeta.totalInstallments === 'number' &&
+                Number.isFinite(rawMeta.totalInstallments)
+                  ? rawMeta.totalInstallments
+                  : undefined,
+              totalAmount:
+                typeof rawMeta.totalAmount === 'number' &&
+                Number.isFinite(rawMeta.totalAmount)
+                  ? rawMeta.totalAmount
+                  : undefined,
+            }
+          : undefined;
       results.push({
         id: tx.id,
         accountId,
@@ -278,6 +385,7 @@ async function fetchAccountTransactionsAllPages(
         type: tx.type,
         date: tx.date,
         status: tx.status,
+        ...(creditCardMetadata ? { creditCardMetadata } : {}),
       });
     }
   };
@@ -392,10 +500,25 @@ export async function syncPluggyItem(
     }
   }
 
-  const itemMeta = await fetchItemMeta();
+  let itemMeta = await fetchItemMeta();
+
+  // Quando o item ainda está coletando contas/cartões no banco (muito comum em Nubank e Banco do Brasil),
+  // aguarda a coleta finalizar antes de ler /accounts para não retornar 0 cartões.
+  if (itemMeta?.status === 'UPDATING') {
+    const MAX_WAIT_ATTEMPTS = 10; // até ~20s
+    for (let attempt = 0; attempt < MAX_WAIT_ATTEMPTS; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      itemMeta = await fetchItemMeta();
+      if (!itemMeta?.status || itemMeta.status !== 'UPDATING') {
+        break;
+      }
+    }
+  }
+
   const institutionName =
     itemMeta?.connector?.name?.trim() || 'Open Finance Brasil';
   const itemStatus = itemMeta?.status ?? undefined;
+  const executionStatus = itemMeta?.executionStatus ?? undefined;
   const lastUpdatedAt = itemMeta?.lastUpdatedAt ?? undefined;
 
   type RawPluggyAccount = {
@@ -417,6 +540,7 @@ export async function syncPluggyItem(
       availableCreditLimit?: number | null;
       balanceCloseDate?: string | null;
       balanceDueDate?: string | null;
+      minimumPayment?: number | null;
     } | null;
   };
 
@@ -427,7 +551,7 @@ export async function syncPluggyItem(
 
   const fetchRawAccounts = async (): Promise<RawPluggyAccount[]> => {
     const accRes = await fetch(
-      `${PLUGGY_API_BASE}/accounts?itemId=${encodeURIComponent(cleanItemId)}`,
+      `${PLUGGY_API_BASE}/accounts?itemId=${encodeURIComponent(cleanItemId)}&pageSize=100`,
       { headers },
     );
     if (!accRes.ok) {
@@ -439,13 +563,13 @@ export async function syncPluggyItem(
 
   let rawAccounts = await fetchRawAccounts();
 
-  // Se o Pluggy ainda estiver finalizando a primeira coleta logo após 100%, aguarda 2s e tenta novamente
-  if (rawAccounts.length === 0 && itemStatus === 'UPDATING') {
+  // Se ainda veio vazio (banco finalizando envio de contas/cartões), tenta novamente por até 6s
+  for (let retry = 0; retry < 3 && rawAccounts.length === 0; retry++) {
     await new Promise((resolve) => setTimeout(resolve, 2000));
     rawAccounts = await fetchRawAccounts();
   }
 
-  const accounts: PluggyAccountPayload[] = rawAccounts.map((a) => {
+  const baseAccounts: PluggyAccountPayload[] = rawAccounts.map((a) => {
     const overdraftContracted = toOptionalFiniteNumber(
       a.bankData?.overdraftContractedLimit,
     );
@@ -463,11 +587,16 @@ export async function syncPluggyItem(
     const availableCreditLimit = toOptionalFiniteNumber(
       a.creditData?.availableCreditLimit,
     );
+    const minimumPayment = toOptionalFiniteNumber(a.creditData?.minimumPayment);
+    const normalizedType: 'BANK' | 'CREDIT' =
+      a.type === 'CREDIT' || a.subtype?.toUpperCase().includes('CREDIT')
+        ? 'CREDIT'
+        : 'BANK';
 
     return {
       id: a.id,
       name: (a.marketingName?.trim() || a.name?.trim() || 'Conta Open Finance'),
-      type: a.type,
+      type: normalizedType,
       subtype: a.subtype,
       balance: toOptionalFiniteNumber(a.balance) ?? closingBalance ?? 0,
       bankData: a.bankData
@@ -484,14 +613,28 @@ export async function syncPluggyItem(
             availableCreditLimit,
             balanceCloseDate: a.creditData.balanceCloseDate ?? undefined,
             balanceDueDate: a.creditData.balanceDueDate ?? undefined,
+            minimumPayment,
           }
         : undefined,
     };
   });
 
-  // Busca todas as páginas de transações de todas as contas EM PARALELO (muito mais rápido)
-  const txPerAccount = await Promise.all(
-    accounts.map((acc) => fetchAccountTransactionsAllPages(acc.id, headers)),
+  // Busca transações e faturas oficiais (/bills) de todos os cartões EM PARALELO
+  const [txPerAccount, billsPerAccount] = await Promise.all([
+    Promise.all(
+      baseAccounts.map((acc) => fetchAccountTransactionsAllPages(acc.id, headers)),
+    ),
+    Promise.all(
+      baseAccounts.map((acc) =>
+        acc.type === 'CREDIT' ? fetchCardBills(acc.id, headers) : Promise.resolve([]),
+      ),
+    ),
+  ]);
+
+  const accounts: PluggyAccountPayload[] = baseAccounts.map((acc, idx) =>
+    acc.type === 'CREDIT' && billsPerAccount[idx].length > 0
+      ? { ...acc, bills: billsPerAccount[idx] }
+      : acc,
   );
   const transactions: PluggyTransactionPayload[] = txPerAccount.flat();
 
@@ -500,6 +643,7 @@ export async function syncPluggyItem(
     itemId: cleanItemId,
     institutionName,
     itemStatus,
+    executionStatus,
     lastUpdatedAt,
     syncedAt: new Date().toISOString(),
     accounts,

@@ -1,5 +1,6 @@
 import type { DatabaseAdapter } from '../database/adapter';
 import {
+  deleteTransaction,
   getSetting,
   insertImportedTransactionsBatch,
   insertTransactionsBatch,
@@ -25,10 +26,27 @@ import {
   inferCategoryFromMerchant,
 } from './autoCategorizer';
 import { addCents, subtractCents } from './currency';
-import type { SyncedBankCardLimit } from './invoicePayment';
+import { computeCardInvoiceDueDate, getYearMonthFromIsoDate } from './financeEngine';
+import type {
+  SyncedBankCardBill,
+  SyncedBankCardLimit,
+} from './invoicePayment';
+import {
+  readMerchantRules,
+  type MerchantCategoryRule,
+} from './merchantRules';
 
 export const OPEN_FINANCE_CONNECTIONS_KEY = 'open_finance_connections_v1';
 export const OPEN_FINANCE_CARD_LIMITS_KEY = 'open_finance_card_limits_v1';
+
+export interface PluggyCreditCardBillPayload {
+  id: string;
+  dueDate: string;
+  billClosingDate?: string;
+  totalAmount: number;
+  minimumPaymentAmount?: number;
+  paidAmount?: number;
+}
 
 export interface PluggyAccountPayload {
   id: string;
@@ -48,7 +66,9 @@ export interface PluggyAccountPayload {
     availableCreditLimit?: number;
     balanceCloseDate?: string;
     balanceDueDate?: string;
+    minimumPayment?: number;
   };
+  bills?: PluggyCreditCardBillPayload[];
 }
 
 export interface PluggyTransactionPayload {
@@ -59,6 +79,12 @@ export interface PluggyTransactionPayload {
   type: 'CREDIT' | 'DEBIT';
   date: string;
   status?: 'POSTED' | 'PENDING';
+  creditCardMetadata?: {
+    billId?: string;
+    installmentNumber?: number;
+    totalInstallments?: number;
+    totalAmount?: number;
+  };
 }
 
 export interface PluggyConnectTokenResponse {
@@ -73,6 +99,7 @@ export interface PluggySyncResponse {
   itemId: string;
   institutionName: string;
   itemStatus?: string;
+  executionStatus?: string;
   lastUpdatedAt?: string;
   syncedAt: string;
   accounts: PluggyAccountPayload[];
@@ -85,6 +112,8 @@ export interface OpenFinanceConnectionRecord {
   mode: 'pluggy_live' | 'pluggy_sandbox';
   lastSyncedAt: string;
   bankUpdatedAt?: string;
+  itemStatus?: string;
+  executionStatus?: string;
   accountsCount: number;
   cardsCount: number;
 }
@@ -95,6 +124,7 @@ export interface MappedOpenFinanceSyncResult {
   cardsToUpsert: CreditCard[];
   newTransactions: Transaction[];
   repairedTransactions: Transaction[];
+  manualDuplicateIdsToDelete: string[];
   cardTransactionsToUpdatePaid: Array<{ id: string; isPaid: boolean }>;
   bankCardLimits: Record<string, SyncedBankCardLimit>;
   skippedDuplicateCount: number;
@@ -132,6 +162,38 @@ function sanitizeIdPart(raw: string): string {
 const INVOICE_PAYMENT_DESC_RE =
   /\b(pagamento\s+(de\s+|da\s+)?fatura|pagto\s+(de\s+|da\s+)?fatura|fatura\s+(de\s+|do\s+)?cartao|pagamento\s+(de\s+|do\s+)?cartao|pagto\s+cartao|deb(ito)?\s+aut(omatico)?\s+(fatura|cartao))\b/i;
 
+const INTERNAL_TRANSFER_DESC_RE =
+  /\b(resgate\s+aut(omatico)?|aplic(acao)?\s+aut(omatica)?|resg\s+aut|aplic\s+aut|aplicacao\s+(cdb|rdb|poupanca|financeira)|resgate\s+(cdb|rdb|poupanca|financeiro|guardar|caixinha)|guardar\s+dinheiro|dinheiro\s+guardado|caixinha|mesma\s+titularidade|transf(erencia)?\s+entre\s+contas|transf\s+mesma\s+tit)\b/i;
+
+const SELF_TRANSFER_CHANNEL_RE = /\b(pix|ted|doc|transf(?:erencia)?)\b/i;
+
+/**
+ * Detecta se um Pix/TED/Transferência foi feito para o próprio titular da conta,
+ * usando dinamicamente o nome + sobrenome cadastrados no perfil do usuário logado.
+ * Multi-usuário: jamais usa nomes fixos no código.
+ */
+export function isSelfTransferByOwnerName(
+  description: string,
+  ownerFullName?: string | null,
+): boolean {
+  if (!ownerFullName || !description) return false;
+  const normDesc = normalizeForMatch(description);
+  if (!SELF_TRANSFER_CHANNEL_RE.test(normDesc)) return false;
+
+  const stopWords = new Set(['da', 'de', 'do', 'das', 'dos', 'e']);
+  const nameTokens = normalizeForMatch(ownerFullName)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !stopWords.has(w));
+
+  if (nameTokens.length < 2) return false;
+  const firstName = nameTokens[0];
+  const lastName = nameTokens[nameTokens.length - 1];
+  if (firstName === lastName) return false;
+
+  return normDesc.includes(firstName) && normDesc.includes(lastName);
+}
+
 function normalizeForMatch(raw: string): string {
   return raw
     .normalize('NFD')
@@ -159,6 +221,9 @@ export function mapPluggySyncToLocalEntities(params: {
   existingCards: readonly CreditCard[];
   existingCategories: readonly Category[];
   existingTransactions: readonly Transaction[];
+  merchantRules?: readonly MerchantCategoryRule[];
+  /** Nome completo do titular logado (ex.: "Primeiro Sobrenome") para detectar Pix entre contas próprias. */
+  ownerFullName?: string | null;
 }): MappedOpenFinanceSyncResult {
   const {
     payload,
@@ -166,6 +231,8 @@ export function mapPluggySyncToLocalEntities(params: {
     existingCards,
     existingCategories,
     existingTransactions,
+    merchantRules,
+    ownerFullName,
   } = params;
 
   const syncedAt = payload.syncedAt || new Date().toISOString();
@@ -242,6 +309,13 @@ export function mapPluggySyncToLocalEntities(params: {
     Array.from(accountsMap.values())[0]?.id ?? existingAccounts[0]?.id ?? null;
 
   const bankCardLimits: Record<string, SyncedBankCardLimit> = {};
+  const billDueDateByBillId = new Map<string, string>();
+  const billPaidByBillId = new Map<string, boolean>();
+  const syncedCardMetaById = new Map<
+    string,
+    { closingDay: number; dueDay: number }
+  >();
+
   const cardsToUpsert: CreditCard[] = cardPayloads.map((cardPayload) => {
     const existing = existingCardByExtId.get(cardPayload.id);
     const localId =
@@ -289,11 +363,79 @@ export function mapPluggySyncToLocalEntities(params: {
       availableLimitCents = Math.max(0, creditLimitCents - usedLimitCents);
     }
 
+    const closingDay = extractDayOfMonth(
+      cardPayload.creditData?.balanceCloseDate,
+      existing?.closingDay ?? 5,
+    );
+    const dueDay = extractDayOfMonth(
+      cardPayload.creditData?.balanceDueDate,
+      existing?.dueDay ?? 12,
+    );
+    syncedCardMetaById.set(localId, { closingDay, dueDay });
+
+    const currentBillDueDate = cardPayload.creditData?.balanceDueDate
+      ? extractIsoDate(cardPayload.creditData.balanceDueDate)
+      : undefined;
+
+    // Mapeia faturas oficiais vindas de GET /bills?accountId=...
+    const billsByMonth: Record<string, SyncedBankCardBill> = {};
+    const todayIso = extractIsoDate(syncedAt);
+    if (Array.isArray(cardPayload.bills) && cardPayload.bills.length > 0) {
+      for (const bill of cardPayload.bills) {
+        if (!bill?.id || !bill?.dueDate) continue;
+        const billDue = extractIsoDate(bill.dueDate);
+        const ym = getYearMonthFromIsoDate(billDue);
+        const totalAmountCents = Math.max(0, reaisToCents(bill.totalAmount));
+        const reportedPaidCents =
+          typeof bill.paidAmount === 'number' && Number.isFinite(bill.paidAmount)
+            ? Math.max(0, reaisToCents(bill.paidAmount))
+            : 0;
+        const isCurrentCycleBill =
+          currentBillDueDate && getYearMonthFromIsoDate(currentBillDueDate) === ym;
+
+        let openCents: number;
+        let paidAmountCents: number;
+        let isPaid: boolean;
+
+        if (usedLimitCents === 0 && rawBalanceCents === 0) {
+          isPaid = true;
+          openCents = 0;
+          paidAmountCents = totalAmountCents;
+        } else if (reportedPaidCents >= totalAmountCents && totalAmountCents > 0) {
+          isPaid = true;
+          openCents = 0;
+          paidAmountCents = totalAmountCents;
+        } else if (!isCurrentCycleBill && billDue < todayIso && reportedPaidCents === 0) {
+          // Fatura de mês anterior já vencida com limite ativo apenas no ciclo novo
+          isPaid = true;
+          openCents = 0;
+          paidAmountCents = totalAmountCents;
+        } else {
+          paidAmountCents = Math.min(totalAmountCents, reportedPaidCents);
+          openCents = Math.max(0, totalAmountCents - paidAmountCents);
+          isPaid = openCents === 0;
+        }
+
+        billDueDateByBillId.set(bill.id, billDue);
+        billPaidByBillId.set(bill.id, isPaid);
+        billsByMonth[ym] = {
+          dueDate: billDue,
+          totalAmountCents,
+          paidAmountCents,
+          openCents,
+          isPaid,
+        };
+      }
+    }
+
     bankCardLimits[localId] = {
       cardId: localId,
       creditLimitCents,
       usedLimitCents,
       availableLimitCents,
+      currentBillCents: rawBalanceCents,
+      ...(currentBillDueDate ? { currentBillDueDate } : {}),
+      ...(Object.keys(billsByMonth).length > 0 ? { billsByMonth } : {}),
       syncedAt,
     };
 
@@ -301,14 +443,8 @@ export function mapPluggySyncToLocalEntities(params: {
       id: localId,
       name: cardPayload.name.trim() || 'Cartão Open Finance',
       creditLimitCents,
-      closingDay: extractDayOfMonth(
-        cardPayload.creditData?.balanceCloseDate,
-        existing?.closingDay ?? 5,
-      ),
-      dueDay: extractDayOfMonth(
-        cardPayload.creditData?.balanceDueDate,
-        existing?.dueDay ?? 12,
-      ),
+      closingDay,
+      dueDay,
       defaultAccountId: existing?.defaultAccountId ?? defaultCheckingAccountId,
       color: existing?.color ?? '#6366F1',
       externalProvider: 'pluggy',
@@ -399,6 +535,33 @@ export function mapPluggySyncToLocalEntities(params: {
 
     const txDate = extractIsoDate(txPayload.date);
 
+    // Para compras no cartão de crédito, calcula a data de vencimento real da fatura:
+    // 1) Se o Pluggy vinculou `creditCardMetadata.billId` a uma fatura oficial, usa o vencimento exato da fatura;
+    // 2) Caso contrário, calcula pelo ciclo de fechamento/vencimento do cartão (evita jogar compra pós-fechamento no mês errado).
+    const cardBillId = txPayload.creditCardMetadata?.billId;
+    const resolvedDueDate = isCard
+      ? (cardBillId && billDueDateByBillId.get(cardBillId)) ||
+        (() => {
+          const meta = localCardId ? syncedCardMetaById.get(localCardId) : undefined;
+          return meta
+            ? computeCardInvoiceDueDate(txDate, meta.closingDay, meta.dueDay)
+            : txDate;
+        })()
+      : txDate;
+
+    const resolvedInstallmentCurrent =
+      isCard &&
+      typeof txPayload.creditCardMetadata?.installmentNumber === 'number' &&
+      txPayload.creditCardMetadata.installmentNumber >= 1
+        ? Math.round(txPayload.creditCardMetadata.installmentNumber)
+        : null;
+    const resolvedInstallmentTotal =
+      isCard &&
+      typeof txPayload.creditCardMetadata?.totalInstallments === 'number' &&
+      txPayload.creditCardMetadata.totalInstallments > 1
+        ? Math.round(txPayload.creditCardMetadata.totalInstallments)
+        : null;
+
     // Conciliação automática: se um débito da conta bancária é pagamento de fatura de cartão,
     // converte em `transfer` negativo vinculado ao cartão (debita da conta SEM duplicar gasto nos gráficos!)
     let isInvoicePaymentTransfer = false;
@@ -427,39 +590,71 @@ export function mapPluggySyncToLocalEntities(params: {
       }
     }
 
+    const normDescForTransfer = normalizeForMatch(txPayload.description || '');
+    const isInternalSweepTransfer =
+      !isCard &&
+      !isInvoicePaymentTransfer &&
+      (INTERNAL_TRANSFER_DESC_RE.test(normDescForTransfer) ||
+        isSelfTransferByOwnerName(txPayload.description || '', ownerFullName));
+
+    const existingTx = existingTxByExtId.get(txPayload.id);
+    // Respeita se o usuário já classificou manualmente esta movimentação como transferência interna
+    const preserveUserTransfer = Boolean(
+      !isCard && existingTx && existingTx.type === 'transfer',
+    );
+    const isTransferMovement =
+      isInvoicePaymentTransfer || isInternalSweepTransfer || preserveUserTransfer;
+
     const resolvedType: Transaction['type'] = isCard
       ? 'card_expense'
-      : isInvoicePaymentTransfer
+      : isTransferMovement
         ? 'transfer'
         : isIncome
           ? 'income'
           : 'expense';
 
-    const effectiveAmountCents = isInvoicePaymentTransfer
-      ? -absAmountCents
+    const effectiveAmountCents = isTransferMovement
+      ? isIncome
+        ? absAmountCents
+        : -absAmountCents
       : absAmountCents;
 
-    const existingTx = existingTxByExtId.get(txPayload.id);
     if (existingTx) {
-      // Se uma sincronização antiga gravou tipo/valor/status errado, corrige automaticamente
-      const nextIsPaid = isCard ? existingTx.isPaid : true;
+      // Se uma sincronização antiga gravou tipo/valor/status/dueDate de fatura errado, corrige automaticamente
+      const nextIsPaid = isCard
+        ? cardBillId && billPaidByBillId.has(cardBillId)
+          ? billPaidByBillId.get(cardBillId)!
+          : existingTx.isPaid
+        : true;
       const nextCardId = isCard
         ? localCardId
         : isInvoicePaymentTransfer
           ? linkedInvoiceCardId
           : existingTx.cardId;
+      const nextDueDate = isCard ? resolvedDueDate : existingTx.dueDate ?? txDate;
+      const nextInstallmentCurrent =
+        resolvedInstallmentCurrent ?? existingTx.installmentCurrent;
+      const nextInstallmentTotal =
+        resolvedInstallmentTotal ?? existingTx.installmentTotal;
+
       if (
         existingTx.type !== resolvedType ||
         existingTx.amountCents !== effectiveAmountCents ||
         existingTx.cardId !== nextCardId ||
-        (!isCard && existingTx.isPaid !== nextIsPaid)
+        existingTx.dueDate !== nextDueDate ||
+        existingTx.installmentCurrent !== nextInstallmentCurrent ||
+        existingTx.installmentTotal !== nextInstallmentTotal ||
+        existingTx.isPaid !== nextIsPaid
       ) {
         const repaired: Transaction = {
           ...existingTx,
           type: resolvedType,
           amountCents: effectiveAmountCents,
           cardId: nextCardId,
-          categoryId: isInvoicePaymentTransfer ? null : existingTx.categoryId,
+          dueDate: nextDueDate,
+          installmentCurrent: nextInstallmentCurrent,
+          installmentTotal: nextInstallmentTotal,
+          categoryId: isTransferMovement ? null : existingTx.categoryId,
           isPaid: nextIsPaid,
           lastSyncedAt: syncedAt,
         };
@@ -474,12 +669,13 @@ export function mapPluggySyncToLocalEntities(params: {
     let resolvedCategoryId: string | null = null;
     let matchedCategory: Category | undefined;
 
-    if (!isInvoicePaymentTransfer) {
+    if (!isTransferMovement) {
       const direction: 'income' | 'expense' = isIncome ? 'income' : 'expense';
       const match = inferCategoryFromMerchant(
         txPayload.description,
         workingCategories,
         direction,
+        merchantRules,
       );
 
       resolvedCategoryId = match.categoryId;
@@ -507,7 +703,11 @@ export function mapPluggySyncToLocalEntities(params: {
     }
 
     // Movimentação bancária vinda do banco (Pix, boleto, débito, TED, fatura paga) já aconteceu: sempre efetivada.
-    const isPaid = !isCard;
+    const isPaid = !isCard
+      ? true
+      : cardBillId && billPaidByBillId.has(cardBillId)
+        ? billPaidByBillId.get(cardBillId)!
+        : false;
 
     newTransactions.push({
       id: `tx_pluggy_${sanitizeIdPart(txPayload.id)}`,
@@ -515,7 +715,7 @@ export function mapPluggySyncToLocalEntities(params: {
       amountCents: effectiveAmountCents,
       description: txPayload.description.trim() || 'Lançamento Open Finance',
       date: txDate,
-      dueDate: txDate,
+      dueDate: resolvedDueDate,
       isPaid,
       isFixed: false,
       isEssential: matchedCategory?.isEssential ?? true,
@@ -523,8 +723,8 @@ export function mapPluggySyncToLocalEntities(params: {
       cardId: isCard ? localCardId : linkedInvoiceCardId,
       categoryId: resolvedCategoryId,
       installmentGroupId: null,
-      installmentCurrent: null,
-      installmentTotal: null,
+      installmentCurrent: resolvedInstallmentCurrent,
+      installmentTotal: resolvedInstallmentTotal,
       importHash: `pluggy_${txPayload.id}`,
       externalProvider: 'pluggy',
       externalId: txPayload.id,
@@ -580,11 +780,184 @@ export function mapPluggySyncToLocalEntities(params: {
     });
   }
 
-  // Calcula o impacto líquido de TODAS as transações pagas (existentes reparadas + novas, incluindo transferências)
+  // Conciliação de transferências entre contas próprias (ex.: saiu R$ 500 do Nubank e entrou R$ 500 no Sicoob em até 2 dias):
+  // converte o par em `transfer` (-abs na origem, +abs no destino) para não inflar Receitas nem Saídas.
+  const allBankCandidatesForPairing: Array<{ tx: Transaction; isNew: boolean }> = [
+    ...newTransactions
+      .filter((t) => t.accountId && (t.type === 'income' || t.type === 'expense'))
+      .map((tx) => ({ tx, isNew: true })),
+    ...existingTransactions
+      .filter((t) => t.accountId && (t.type === 'income' || t.type === 'expense'))
+      .map((tx) => ({ tx: repairedById.get(tx.id) ?? tx, isNew: false })),
+  ];
+  const pairedSelfTransferIds = new Set<string>();
+
+  for (const outEntry of allBankCandidatesForPairing) {
+    if (outEntry.tx.type !== 'expense' || pairedSelfTransferIds.has(outEntry.tx.id)) {
+      continue;
+    }
+    const outDate = outEntry.tx.dueDate ?? outEntry.tx.date;
+    const matchIn = allBankCandidatesForPairing.find(
+      (inEntry) =>
+        inEntry.tx.type === 'income' &&
+        !pairedSelfTransferIds.has(inEntry.tx.id) &&
+        inEntry.tx.accountId !== outEntry.tx.accountId &&
+        inEntry.tx.amountCents === outEntry.tx.amountCents &&
+        daysBetweenDates(outDate, inEntry.tx.dueDate ?? inEntry.tx.date) <= 2,
+    );
+    if (!matchIn) continue;
+
+    pairedSelfTransferIds.add(outEntry.tx.id);
+    pairedSelfTransferIds.add(matchIn.tx.id);
+
+    const convertToTransfer = (
+      entry: { tx: Transaction; isNew: boolean },
+      signedAmount: number,
+    ) => {
+      if (entry.isNew) {
+        entry.tx.type = 'transfer';
+        entry.tx.amountCents = signedAmount;
+        entry.tx.categoryId = null;
+      } else {
+        const updated: Transaction = {
+          ...entry.tx,
+          type: 'transfer',
+          amountCents: signedAmount,
+          categoryId: null,
+        };
+        repairedById.set(updated.id, updated);
+        const idx = repairedTransactions.findIndex((r) => r.id === updated.id);
+        if (idx >= 0) {
+          repairedTransactions[idx] = updated;
+        } else {
+          repairedTransactions.push(updated);
+        }
+      }
+    };
+
+    convertToTransfer(outEntry, -Math.abs(outEntry.tx.amountCents));
+    convertToTransfer(matchIn, Math.abs(matchIn.tx.amountCents));
+  }
+
+  // Conciliação anti-duplicidade entre lançamentos MANUAIS (ex.: "Salario quinzena", conta fixa prevista ou captura de notificação Android)
+  // e o lançamento real que caiu no banco/cartão via Open Finance (mesma direção, mesmo valor dentro de ±R$ 2 ou 1%, ±7 dias).
+  // Em vez de somar os dois valores, o lançamento real do banco absorve a categoria/flag fixa e remove o duplicado manual!
+  const manualDuplicateIdsToDelete: string[] = [];
+  const consumedManualIds = new Set<string>();
+  const manualCandidates = existingTransactions.filter(
+    (tx) =>
+      tx.externalProvider === null &&
+      (tx.type === 'income' ||
+        tx.type === 'expense' ||
+        (tx.type === 'card_expense' && tx.importHash?.startsWith('notif_'))) &&
+      tx.amountCents > 0,
+  );
+
+  if (manualCandidates.length > 0) {
+    const bankEffectiveTxs: Array<{ tx: Transaction; isNew: boolean }> = [
+      ...newTransactions
+        .filter(
+          (tx) =>
+            tx.externalProvider === 'pluggy' &&
+            (tx.type === 'income' ||
+              tx.type === 'expense' ||
+              tx.type === 'card_expense'),
+        )
+        .map((tx) => ({ tx, isNew: true })),
+      ...existingTransactions
+        .filter(
+          (tx) =>
+            tx.externalProvider === 'pluggy' &&
+            (tx.type === 'income' ||
+              tx.type === 'expense' ||
+              tx.type === 'card_expense'),
+        )
+        .map((tx) => ({ tx: repairedById.get(tx.id) ?? tx, isNew: false })),
+    ];
+
+    for (const entry of bankEffectiveTxs) {
+      const bankTx = entry.tx;
+      const bankDate = bankTx.type === 'card_expense' ? bankTx.date : (bankTx.dueDate ?? bankTx.date);
+      const toleranceCents = Math.max(200, Math.round(bankTx.amountCents * 0.01));
+
+      // Prioriza manuais vindos de notificação, sem conta (previstos), fixos ou ainda pendentes
+      const matchingManual = manualCandidates
+        .filter((m) => {
+          if (consumedManualIds.has(m.id)) return false;
+          if (m.type !== bankTx.type) return false;
+          if (m.type === 'card_expense') {
+            if (m.cardId && bankTx.cardId && m.cardId !== bankTx.cardId) return false;
+          } else if (m.accountId && bankTx.accountId && m.accountId !== bankTx.accountId) {
+            return false;
+          }
+          if (Math.abs(m.amountCents - bankTx.amountCents) > toleranceCents) {
+            return false;
+          }
+          const manualDate = m.type === 'card_expense' ? m.date : (m.dueDate ?? m.date);
+          if (daysBetweenDates(manualDate, bankDate) > 7) return false;
+          return true;
+        })
+        .sort((a, b) => {
+          const scoreA =
+            (a.importHash?.startsWith('notif_') ? 6 : 0) +
+            (a.isFixed ? 4 : 0) +
+            (!a.isPaid ? 2 : 0) +
+            (a.accountId === null ? 2 : 0);
+          const scoreB =
+            (b.importHash?.startsWith('notif_') ? 6 : 0) +
+            (b.isFixed ? 4 : 0) +
+            (!b.isPaid ? 2 : 0) +
+            (b.accountId === null ? 2 : 0);
+          if (scoreB !== scoreA) return scoreB - scoreA;
+          return (
+            daysBetweenDates(a.date, bankDate) -
+            daysBetweenDates(b.date, bankDate)
+          );
+        })[0];
+
+      if (!matchingManual) continue;
+
+      consumedManualIds.add(matchingManual.id);
+      manualDuplicateIdsToDelete.push(matchingManual.id);
+
+      const mergedCategoryId = bankTx.categoryId ?? matchingManual.categoryId;
+      const mergedIsFixed = bankTx.isFixed || matchingManual.isFixed;
+      const mergedIsEssential = matchingManual.isEssential;
+
+      if (entry.isNew) {
+        bankTx.categoryId = mergedCategoryId;
+        bankTx.isFixed = mergedIsFixed;
+        bankTx.isEssential = mergedIsEssential;
+      } else if (
+        bankTx.categoryId !== mergedCategoryId ||
+        bankTx.isFixed !== mergedIsFixed
+      ) {
+        const updatedBankTx: Transaction = {
+          ...bankTx,
+          categoryId: mergedCategoryId,
+          isFixed: mergedIsFixed,
+          isEssential: mergedIsEssential,
+        };
+        repairedById.set(updatedBankTx.id, updatedBankTx);
+        const existingIdx = repairedTransactions.findIndex(
+          (r) => r.id === updatedBankTx.id,
+        );
+        if (existingIdx >= 0) {
+          repairedTransactions[existingIdx] = updatedBankTx;
+        } else {
+          repairedTransactions.push(updatedBankTx);
+        }
+      }
+    }
+  }
+
+  // Calcula o impacto líquido de TODAS as transações pagas (excluindo os manuais duplicados já absorvidos)
   // exatamente como computeAccountBalanceSnapshot faz, para que o saldo exibido bata no centavo com o banco!
   const totalPaidDeltaByAccount = new Map<string, number>();
   const allAccountEffectiveTxs: Transaction[] = [
-    ...existingTransactions.map((tx) => repairedById.get(tx.id) ?? tx),
+    ...existingTransactions
+      .filter((tx) => !consumedManualIds.has(tx.id))
+      .map((tx) => repairedById.get(tx.id) ?? tx),
     ...newTransactions,
   ];
   for (const tx of allAccountEffectiveTxs) {
@@ -610,32 +983,41 @@ export function mapPluggySyncToLocalEntities(params: {
     }
   }
 
-  // Reconcilia status de pagamento (isPaid) de compras do cartão conforme o limite realmente usado no banco.
-  // Se a fatura já foi paga (usedLimitCents === 0), todas as compras anteriores ficam marcadas como pagas
-  // para nunca estourar o limite artificialmente com meses antigos!
+  // Reconcilia status de pagamento (isPaid) de compras do cartão conforme as faturas oficiais (/bills)
+  // e o limite realmente usado no banco. Se o cartão tem faturas oficiais por mês, respeita o status
+  // de cada fatura; caso contrário usa o saldo comprometido atual do banco.
   const cardTransactionsToUpdatePaid: Array<{ id: string; isPaid: boolean }> = [];
   const newTxById = new Map(newTransactions.map((t) => [t.id, t]));
 
   for (const [cardId, limitInfo] of Object.entries(bankCardLimits)) {
     const cardTxs = [
-      ...existingTransactions.filter(
-        (t) =>
-          t.type === 'card_expense' &&
-          t.cardId === cardId &&
-          t.externalProvider === 'pluggy',
-      ),
+      ...existingTransactions
+        .filter(
+          (t) =>
+            t.type === 'card_expense' &&
+            t.cardId === cardId &&
+            t.externalProvider === 'pluggy',
+        )
+        .map((t) => repairedById.get(t.id) ?? t),
       ...newTransactions.filter(
         (t) => t.type === 'card_expense' && t.cardId === cardId,
       ),
     ].sort((a, b) => {
-      const dateCmp = b.date.localeCompare(a.date);
+      const dateCmp = (b.dueDate ?? b.date).localeCompare(a.dueDate ?? a.date);
       return dateCmp !== 0 ? dateCmp : b.id.localeCompare(a.id);
     });
 
+    const billsByMonth = limitInfo.billsByMonth;
     let remainingOpenCents = limitInfo.usedLimitCents;
+
     for (const tx of cardTxs) {
+      const txInvoiceYm = getYearMonthFromIsoDate(tx.dueDate ?? tx.date);
+      const matchedBill = billsByMonth?.[txInvoiceYm];
+
       let shouldBePaid: boolean;
-      if (remainingOpenCents <= 0) {
+      if (matchedBill) {
+        shouldBePaid = matchedBill.isPaid;
+      } else if (remainingOpenCents <= 0) {
         shouldBePaid = true;
       } else if (tx.amountCents <= remainingOpenCents + 100) {
         shouldBePaid = false;
@@ -673,6 +1055,7 @@ export function mapPluggySyncToLocalEntities(params: {
     cardsToUpsert,
     newTransactions,
     repairedTransactions,
+    manualDuplicateIdsToDelete,
     cardTransactionsToUpdatePaid,
     bankCardLimits,
     skippedDuplicateCount,
@@ -776,15 +1159,39 @@ export async function syncPluggyItemIntoDatabase(
     forceRefresh: options?.forceRefresh,
   });
 
-  const [accounts, cards, categories, transactions, existingLimits, existingConns] =
-    await Promise.all([
-      listAccounts(db, { includeArchived: true }),
-      listCreditCards(db),
-      listCategories(db),
-      listTransactions(db),
-      readBankCardLimitsMap(db),
-      readOpenFinanceConnections(db),
-    ]);
+  const [
+    accounts,
+    cards,
+    categories,
+    transactions,
+    existingLimits,
+    existingConns,
+    merchantRules,
+    rawActiveProfile,
+  ] = await Promise.all([
+    listAccounts(db, { includeArchived: true }),
+    listCreditCards(db),
+    listCategories(db),
+    listTransactions(db),
+    readBankCardLimitsMap(db),
+    readOpenFinanceConnections(db),
+    readMerchantRules(db),
+    getSetting(db, 'user_profile_active_v1'),
+  ]);
+
+  let ownerFullName: string | null = null;
+  if (rawActiveProfile) {
+    try {
+      const parsed = JSON.parse(rawActiveProfile) as {
+        firstName?: string;
+        lastName?: string;
+      };
+      const full = `${parsed?.firstName ?? ''} ${parsed?.lastName ?? ''}`.trim();
+      if (full) ownerFullName = full;
+    } catch {
+      // Ignora JSON inválido
+    }
+  }
 
   const mapped = mapPluggySyncToLocalEntities({
     payload,
@@ -792,6 +1199,8 @@ export async function syncPluggyItemIntoDatabase(
     existingCards: cards,
     existingCategories: categories,
     existingTransactions: transactions,
+    merchantRules,
+    ownerFullName,
   });
 
   for (const cat of mapped.categoriesToUpsert) {
@@ -808,6 +1217,9 @@ export async function syncPluggyItemIntoDatabase(
   }
   if (mapped.repairedTransactions.length > 0) {
     await insertTransactionsBatch(db, mapped.repairedTransactions);
+  }
+  for (const dupId of mapped.manualDuplicateIdsToDelete) {
+    await deleteTransaction(db, dupId);
   }
   for (const upd of mapped.cardTransactionsToUpdatePaid) {
     await setTransactionPaid(db, upd.id, upd.isPaid);
@@ -839,6 +1251,8 @@ export async function syncPluggyItemIntoDatabase(
     mode: payload.mode,
     lastSyncedAt: payload.syncedAt,
     bankUpdatedAt: payload.lastUpdatedAt,
+    itemStatus: payload.itemStatus,
+    executionStatus: payload.executionStatus,
     accountsCount: mapped.accountsToUpsert.length,
     cardsCount: mapped.cardsToUpsert.length,
   };

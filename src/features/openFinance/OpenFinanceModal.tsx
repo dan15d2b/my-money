@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ExternalLink,
@@ -7,6 +8,7 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  ShieldAlert,
   Trash2,
   X,
 } from 'lucide-react';
@@ -145,10 +147,15 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
         setShowManualFallback(false);
         setFallbackConnectUrl(null);
 
+        const dedupNote =
+          mapped.manualDuplicateIdsToDelete.length > 0
+            ? ` · ${mapped.manualDuplicateIdsToDelete.length} lançamento(s) manual(is) conciliado(s) sem duplicar`
+            : '';
+
         setSuccessMessage(
-          `${record.institutionName} sincronizado! ${mapped.accountsToUpsert.length} conta(s), ${mapped.cardsToUpsert.length} cartão(ões) e ${mapped.newTransactions.length} novo(s) lançamento(s)` +
+          `${record.institutionName} sincronizado! ${mapped.accountsToUpsert.length} conta(s), ${mapped.cardsToUpsert.length} cartão(ões) e ${mapped.newTransactions.length} novo(s) lançamento(s)${dedupNote}` +
             (mapped.skippedDuplicateCount > 0
-              ? ` (${mapped.skippedDuplicateCount} duplicados ignorados).`
+              ? ` (${mapped.skippedDuplicateCount} já existentes).`
               : '.'),
         );
       } catch (err: unknown) {
@@ -262,6 +269,60 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
     await persistConnections(next);
   };
 
+  const handleSyncAll = async () => {
+    if (!isReady || connections.length === 0 || busyAction !== null) return;
+    setBusyAction('sync');
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    let totalAccounts = 0;
+    let totalCards = 0;
+    let totalNew = 0;
+    let totalDedup = 0;
+    let latestConns = connectionsRef.current;
+    const failedNames: string[] = [];
+
+    try {
+      for (const conn of connectionsRef.current) {
+        setSyncingItemId(conn.itemId);
+        try {
+          const { mapped, allConnections } = await syncPluggyItemIntoDatabase(
+            db,
+            conn.itemId,
+            {
+              institutionHint: conn.institutionName,
+              forceRefresh: true,
+            },
+          );
+          totalAccounts += mapped.accountsToUpsert.length;
+          totalCards += mapped.cardsToUpsert.length;
+          totalNew += mapped.newTransactions.length;
+          totalDedup += mapped.manualDuplicateIdsToDelete.length;
+          latestConns = allConnections;
+        } catch {
+          failedNames.push(conn.institutionName);
+        }
+      }
+
+      connectionsRef.current = latestConns;
+      setConnections(latestConns);
+      notifyDataChanged();
+
+      if (failedNames.length > 0) {
+        setErrorMessage(
+          `Alguns bancos não responderam agora: ${failedNames.join(', ')}. Tente renovar a autorização neles.`,
+        );
+      }
+      setSuccessMessage(
+        `Todos os bancos verificados! ${totalAccounts} conta(s), ${totalCards} cartão(ões), ${totalNew} novo(s) lançamento(s)` +
+          (totalDedup > 0 ? ` e ${totalDedup} duplicado(s) conciliado(s).` : '.'),
+      );
+    } finally {
+      setBusyAction(null);
+      setSyncingItemId(null);
+    }
+  };
+
   return (
     <div
       role="dialog"
@@ -365,9 +426,29 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
 
               {/* Lista de Bancos Conectados */}
               <div className="flex flex-col gap-2.5">
-                <span className="text-xs font-semibold uppercase tracking-wider text-muted">
-                  Conexões ativas ({connections.length})
-                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-muted">
+                    Conexões ativas ({connections.length})
+                  </span>
+                  {connections.length > 1 && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleSyncAll()}
+                      className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold transition-transform active:scale-95 disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--color-brand-soft)',
+                        color: 'var(--color-brand)',
+                      }}
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${busyAction === 'sync' ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>Sincronizar todos</span>
+                    </button>
+                  )}
+                </div>
 
                 {connections.length === 0 ? (
                   <div className="card-surface rounded-2xl p-4 text-center">
@@ -375,15 +456,21 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
                       Nenhum banco conectado ainda
                     </p>
                     <p className="mt-1 text-[11px] text-muted">
-                      Toque em &ldquo;Conectar novo banco&rdquo; acima. Assim
-                      que autorizar no seu banco, contas, cartões e extrato
-                      entram automaticamente aqui.
+                      Toque em &ldquo;Conectar novo banco&rdquo; acima para conectar
+                      Sicoob, Nubank, Banco do Brasil e outros bancos.
                     </p>
                   </div>
                 ) : (
                   connections.map((conn) => {
                     const isThisSyncing =
                       busyAction === 'sync' && syncingItemId === conn.itemId;
+                    const needsReconnect =
+                      conn.itemStatus === 'LOGIN_ERROR' ||
+                      conn.itemStatus === 'OUTDATED' ||
+                      conn.itemStatus === 'WAITING_USER_INPUT' ||
+                      (conn.accountsCount === 0 && conn.cardsCount === 0);
+                    const isUpdating = conn.itemStatus === 'UPDATING';
+
                     return (
                       <div
                         key={conn.itemId}
@@ -392,20 +479,54 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
-                              <CheckCircle2
-                                className="h-4 w-4 shrink-0"
-                                style={{ color: 'var(--color-positive)' }}
-                                aria-hidden="true"
-                              />
+                              {needsReconnect ? (
+                                <AlertTriangle
+                                  className="h-4 w-4 shrink-0"
+                                  style={{ color: 'var(--color-warning)' }}
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <CheckCircle2
+                                  className="h-4 w-4 shrink-0"
+                                  style={{ color: 'var(--color-positive)' }}
+                                  aria-hidden="true"
+                                />
+                              )}
                               <p className="truncate text-xs font-bold text-ink">
                                 {conn.institutionName}
                               </p>
                             </div>
                             <p className="mt-0.5 text-[11px] text-muted">
                               {conn.accountsCount} conta(s) · {conn.cardsCount}{' '}
-                              cartão(ões) · Última sinc.:{' '}
-                              {formatSyncTime(conn.lastSyncedAt)}
+                              cartão(ões)
                             </p>
+                            <p className="mt-0.5 text-[10px] text-muted">
+                              {conn.bankUpdatedAt
+                                ? `Banco atualizado: ${formatSyncTime(conn.bankUpdatedAt)} · `
+                                : ''}
+                              Verificado: {formatSyncTime(conn.lastSyncedAt)}
+                            </p>
+                            {needsReconnect && (
+                              <p
+                                className="mt-1 flex items-center gap-1 text-[10px] font-semibold"
+                                style={{ color: 'var(--color-warning)' }}
+                              >
+                                <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>
+                                  {conn.accountsCount === 0 && conn.cardsCount === 0
+                                    ? 'Nenhuma conta/cartão retornado ainda — renove ou sincronize.'
+                                    : 'Autorização expirada ou pendente no banco — toque em Renovar.'}
+                                </span>
+                              </p>
+                            )}
+                            {isUpdating && (
+                              <p
+                                className="mt-1 text-[10px] font-semibold"
+                                style={{ color: 'var(--color-brand)' }}
+                              >
+                                Banco ainda coletando dados... aguarde alguns segundos e toque em Sincronizar.
+                              </p>
+                            )}
                           </div>
 
                           <button
@@ -420,34 +541,56 @@ export function OpenFinanceModal({ isOpen, onClose }: OpenFinanceModalProps) {
                           </button>
                         </div>
 
-                        <button
-                          type="button"
-                          disabled={busyAction !== null}
-                          onClick={() =>
-                            void executeSync(conn.itemId, {
-                              institutionHint: conn.institutionName,
-                              forceRefresh: true,
-                            })
-                          }
-                          className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border text-xs font-bold"
-                          style={{
-                            backgroundColor: 'var(--color-bg-app)',
-                            borderColor: 'var(--color-brand)',
-                            color: 'var(--color-brand)',
-                          }}
-                        >
-                          <RefreshCw
-                            className={`h-3.5 w-3.5 ${
-                              isThisSyncing ? 'animate-spin' : ''
-                            }`}
-                            aria-hidden="true"
-                          />
-                          <span>
-                            {isThisSyncing
-                              ? 'Sincronizando...'
-                              : 'Sincronizar agora'}
-                          </span>
-                        </button>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() =>
+                              void executeSync(conn.itemId, {
+                                institutionHint: conn.institutionName,
+                                forceRefresh: true,
+                              })
+                            }
+                            className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl border px-2 text-xs font-bold disabled:opacity-50"
+                            style={{
+                              backgroundColor: 'var(--color-bg-app)',
+                              borderColor: 'var(--color-brand)',
+                              color: 'var(--color-brand)',
+                            }}
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 ${
+                                isThisSyncing ? 'animate-spin' : ''
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <span>
+                              {isThisSyncing ? 'Sincronizando...' : 'Sincronizar'}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleStartConnect(conn.itemId)}
+                            className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl border px-2 text-xs font-bold disabled:opacity-50"
+                            style={
+                              needsReconnect
+                                ? {
+                                    backgroundColor: 'var(--color-warning-soft)',
+                                    borderColor: 'var(--color-warning)',
+                                    color: 'var(--color-warning)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--color-bg-app)',
+                                    borderColor: 'var(--color-border-subtle)',
+                                    color: 'var(--color-text-secondary)',
+                                  }
+                            }
+                          >
+                            <span>Renovar banco</span>
+                          </button>
+                        </div>
                       </div>
                     );
                   })

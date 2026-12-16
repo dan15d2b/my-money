@@ -14,6 +14,7 @@ import {
   calculateMonthlyInterestCents,
   divideCentsIntoInstallments,
 } from './currency';
+import type { SyncedBankCardLimit } from './invoicePayment';
 
 export interface ParsedIsoDate {
   year: number;
@@ -158,16 +159,40 @@ export function computeRealFreeBalanceCents(params: {
 }
 
 /**
+ * Calcula a data de vencimento da fatura (YYYY-MM-DD) para uma compra avulsa
+ * respeitando o dia de fechamento (closingDay) e vencimento (dueDay) do cartão.
+ */
+export function computeCardInvoiceDueDate(
+  purchaseIsoDate: string,
+  closingDay: number,
+  dueDay: number,
+): string {
+  const parsed = parseIsoDate(purchaseIsoDate);
+  const closingOffset = parsed.day >= closingDay ? 1 : 0;
+  const dueAfterClosingOffset = dueDay <= closingDay ? 1 : 0;
+  const dueYM = addMonthsToYearMonth(
+    parsed.year,
+    parsed.month,
+    closingOffset + dueAfterClosingOffset,
+  );
+  return formatIsoDate(dueYM.year, dueYM.month, dueDay);
+}
+
+/**
  * Calcula o resumo da fatura de um cartão em um determinado mês (YYYY-MM).
+ * Quando o cartão é conectado via Open Finance e o banco informou a fatura oficial
+ * (via `/bills` ou `balance` do ciclo atual), prioriza o valor oficial do banco.
  */
 export function computeCardInvoiceForMonth(
   card: CreditCard,
   transactions: readonly Transaction[],
   yearMonth: string,
+  syncedLimit?: SyncedBankCardLimit | null,
 ): CardInvoiceSummary {
   let totalCents = 0;
   let paidCents = 0;
   let transactionCount = 0;
+  let manualOpenAfterSyncCents = 0;
 
   for (const tx of transactions) {
     if (tx.type !== 'card_expense' || tx.cardId !== card.id) continue;
@@ -177,8 +202,62 @@ export function computeCardInvoiceForMonth(
     totalCents = addCents(totalCents, tx.amountCents);
     if (tx.isPaid) {
       paidCents = addCents(paidCents, tx.amountCents);
+    } else if (
+      syncedLimit &&
+      tx.externalProvider !== 'pluggy' &&
+      tx.createdAt > syncedLimit.syncedAt
+    ) {
+      manualOpenAfterSyncCents = addCents(manualOpenAfterSyncCents, tx.amountCents);
     }
     transactionCount += 1;
+  }
+
+  if (syncedLimit && card.externalProvider === 'pluggy') {
+    const officialBill = syncedLimit.billsByMonth?.[yearMonth];
+    if (officialBill) {
+      const billTotal = addCents(
+        officialBill.totalAmountCents,
+        manualOpenAfterSyncCents,
+      );
+      const billOpen = addCents(
+        officialBill.openCents,
+        manualOpenAfterSyncCents,
+      );
+      const billPaid = Math.max(0, billTotal - billOpen);
+      return {
+        cardId: card.id,
+        cardName: card.name,
+        yearMonth,
+        totalCents: billTotal,
+        paidCents: billPaid,
+        openCents: billOpen,
+        transactionCount,
+      };
+    }
+
+    const currentDueYm = syncedLimit.currentBillDueDate
+      ? getYearMonthFromIsoDate(syncedLimit.currentBillDueDate)
+      : null;
+    if (
+      currentDueYm === yearMonth &&
+      typeof syncedLimit.currentBillCents === 'number' &&
+      Number.isFinite(syncedLimit.currentBillCents)
+    ) {
+      const bankOpen = addCents(
+        Math.max(0, syncedLimit.currentBillCents),
+        manualOpenAfterSyncCents,
+      );
+      const bankTotal = Math.max(totalCents, addCents(bankOpen, paidCents));
+      return {
+        cardId: card.id,
+        cardName: card.name,
+        yearMonth,
+        totalCents: bankTotal,
+        paidCents: Math.max(0, bankTotal - bankOpen),
+        openCents: bankOpen,
+        transactionCount,
+      };
+    }
   }
 
   return {
@@ -276,6 +355,7 @@ export interface MonthlySummaryInput {
   accounts: readonly Account[];
   creditCards: readonly CreditCard[];
   transactions: readonly Transaction[];
+  bankCardLimits?: Readonly<Record<string, SyncedBankCardLimit>>;
   yearMonth: string; // YYYY-MM
   today: string; // YYYY-MM-DD
 }
@@ -331,9 +411,14 @@ export function computeMonthlyFinanceSummary(
     0,
   );
 
-  // Faturas dos cartões no mês
+  // Faturas dos cartões no mês (prioriza fatura oficial do banco quando conectado via Open Finance)
   const cardInvoices = input.creditCards.map((card) =>
-    computeCardInvoiceForMonth(card, input.transactions, input.yearMonth),
+    computeCardInvoiceForMonth(
+      card,
+      input.transactions,
+      input.yearMonth,
+      input.bankCardLimits?.[card.id] ?? null,
+    ),
   );
   const currentInvoiceTotalCents = cardInvoices.reduce(
     (sum, inv) => addCents(sum, inv.openCents),

@@ -15,6 +15,10 @@ import {
   syncPluggyItemIntoDatabase,
 } from '../core/openFinanceSync';
 import {
+  drainAndroidBankNotifications,
+  subscribeLiveAndroidBankNotifications,
+} from '../services/bankNotifications';
+import {
   createEmptySyncTracker,
   getOrCreateSyncDeviceId,
   initializeAndSubscribeCloudSync,
@@ -70,7 +74,12 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
     notifyDataChanged,
     notifyRemoteDataApplied,
   } = useDatabase();
-  const { profile, isAuthenticated, isFirebaseConfigured } = useAuth();
+  const {
+    profile,
+    isAuthenticated,
+    isFirebaseConfigured,
+    needsProfileCompletion,
+  } = useAuth();
 
   const [status, setStatus] = useState<CloudSyncStatus>('idle');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
@@ -135,10 +144,21 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
     runBankAutoRefreshRef.current = runBankAutoRefresh;
   }, [runBankAutoRefresh]);
 
-  // Gatilhos da atualização automática do Open Finance
+  // Gatilhos da atualização automática do Open Finance + Leitura de Notificações Android
   useEffect(() => {
     if (!isReady || !isAuthenticated) return;
 
+    const ownerFullName = profile
+      ? `${profile.firstName} ${profile.lastName}`.trim()
+      : null;
+
+    const drainNotifs = () => {
+      void drainAndroidBankNotifications(db, ownerFullName).then((count) => {
+        if (count > 0) notifyDataChanged();
+      });
+    };
+
+    drainNotifs();
     void runBankAutoRefresh();
 
     const intervalId = window.setInterval(() => {
@@ -149,6 +169,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
 
     const handleVisible = () => {
       if (document.visibilityState === 'visible') {
+        drainNotifs();
         void runBankAutoRefresh();
       }
     };
@@ -159,15 +180,32 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
     window.addEventListener('online', handleOnline);
 
     let appStateHandle: PluginListenerHandle | null = null;
+    let liveNotifHandle: PluginListenerHandle | null = null;
     let disposed = false;
     if (Capacitor.isNativePlatform()) {
       void CapacitorApp.addListener('appStateChange', ({ isActive }) => {
-        if (isActive) void runBankAutoRefresh();
+        if (isActive) {
+          drainNotifs();
+          void runBankAutoRefresh();
+        }
       }).then((handle) => {
         if (disposed) {
           void handle.remove();
         } else {
           appStateHandle = handle;
+        }
+      });
+
+      void subscribeLiveAndroidBankNotifications(
+        db,
+        () => notifyDataChanged(),
+        ownerFullName,
+      ).then((handle) => {
+        if (!handle) return;
+        if (disposed) {
+          void handle.remove();
+        } else {
+          liveNotifHandle = handle;
         }
       });
     }
@@ -178,8 +216,9 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
       document.removeEventListener('visibilitychange', handleVisible);
       window.removeEventListener('online', handleOnline);
       void appStateHandle?.remove();
+      void liveNotifHandle?.remove();
     };
-  }, [isAuthenticated, isReady, runBankAutoRefresh]);
+  }, [db, isAuthenticated, isReady, notifyDataChanged, profile, runBankAutoRefresh]);
 
   // Aquece silenciosamente o backend Open Finance (Render) ao abrir o app
   useEffect(() => {
@@ -190,9 +229,15 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  // Inicializa hidratação e listeners em tempo real quando autenticado
+  // Inicializa hidratação e listeners em tempo real quando autenticado e com perfil completo
   useEffect(() => {
-    if (!isReady || !isAuthenticated || !profile?.uid || !isFirebaseConfigured) {
+    if (
+      !isReady ||
+      !isAuthenticated ||
+      !profile?.uid ||
+      !isFirebaseConfigured ||
+      needsProfileCompletion
+    ) {
       isInitializedRef.current = false;
       setStatus('idle');
       return;
@@ -274,6 +319,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
     isAuthenticated,
     isFirebaseConfigured,
     isReady,
+    needsProfileCompletion,
     notifyRemoteDataApplied,
     profile?.uid,
   ]);

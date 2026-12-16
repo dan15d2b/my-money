@@ -11,6 +11,7 @@ import { TabTransition } from './components/motion/TabTransition';
 import { DashboardTab } from './features/dashboard/DashboardTab';
 import type { PlanningSubTab } from './features/planning/PlanningTab';
 import { LockScreen } from './features/settings/LockScreen';
+import type { ExtractPresetFilter } from './features/transactions/ExtractTab';
 import type { TabId } from './types/navigation';
 
 const AuthScreen = lazy(() =>
@@ -87,6 +88,10 @@ function AppShell() {
     useState<PlanningSubTab>('fixed_bills');
   const [planningNonce, setPlanningNonce] = useState(0);
   const [aiExpandNonce, setAiExpandNonce] = useState(0);
+  const [extractPreset, setExtractPreset] = useState<ExtractPresetFilter | null>(
+    null,
+  );
+  const [extractPresetNonce, setExtractPresetNonce] = useState(0);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isOpenFinanceOpen, setIsOpenFinanceOpen] = useState(false);
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
@@ -139,6 +144,12 @@ function AppShell() {
     setAiExpandNonce((n) => n + 1);
   };
 
+  const handleOpenExtractWithFilter = (preset: ExtractPresetFilter) => {
+    setExtractPreset(preset);
+    setExtractPresetNonce((n) => n + 1);
+    setActiveTab('extrato');
+  };
+
   const renderActiveTab = () => {
     switch (activeTab) {
       case 'inicio':
@@ -147,12 +158,17 @@ function AppShell() {
             onNavigate={handleNavigate}
             onOpenAccounts={handleOpenAccounts}
             onOpenFixedBills={handleOpenFixedBills}
+            onOpenExtractFilter={handleOpenExtractWithFilter}
           />
         );
       case 'extrato':
         return (
           <Suspense fallback={<TabFallback />}>
-            <ExtractTab onOpenQuickAdd={() => setIsQuickAddOpen(true)} />
+            <ExtractTab
+              onOpenQuickAdd={() => setIsQuickAddOpen(true)}
+              presetFilter={extractPreset}
+              presetNonce={extractPresetNonce}
+            />
           </Suspense>
         );
       case 'cartoes':
@@ -181,6 +197,7 @@ function AppShell() {
             onNavigate={handleNavigate}
             onOpenAccounts={handleOpenAccounts}
             onOpenFixedBills={handleOpenFixedBills}
+            onOpenExtractFilter={handleOpenExtractWithFilter}
           />
         );
     }
