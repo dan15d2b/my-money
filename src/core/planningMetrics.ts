@@ -1,9 +1,7 @@
 import type { Category, Goal, Transaction } from '../types/finance';
-import { addCents, assertIntegerCents } from './currency';
-import {
-  getEffectiveTransactionDate,
-  getYearMonthFromIsoDate,
-} from './financeEngine';
+import { computeCategoryExpenseBreakdown } from './autoCategorizer';
+import { assertIntegerCents } from './currency';
+import type { MerchantCategoryRule } from './merchantRules';
 
 export interface CategoryBudgetComparison {
   categoryId: string;
@@ -18,27 +16,25 @@ export interface CategoryBudgetComparison {
 }
 
 /**
- * Calcula o comparativo Planejado vs. Real por categoria de despesa no mês (YYYY-MM).
+ * Calcula o comparativo Planejado vs. Real por categoria de despesa no mês (YYYY-MM),
+ * usando exatamente o mesmo motor de categorização da Home (regras aprendidas + auto-categorização).
  */
 export function computeBudgetComparison(params: {
   categories: readonly Category[];
   transactions: readonly Transaction[];
+  merchantRules?: readonly MerchantCategoryRule[];
   yearMonth: string;
 }): CategoryBudgetComparison[] {
   const expenseCategories = params.categories.filter((c) => c.type === 'expense');
-  const spentByCategory = new Map<string, number>();
-
-  for (const tx of params.transactions) {
-    if (tx.type !== 'expense' && tx.type !== 'card_expense') continue;
-    const txYM = getYearMonthFromIsoDate(getEffectiveTransactionDate(tx));
-    if (txYM !== params.yearMonth) continue;
-    if (!tx.categoryId) continue;
-
-    spentByCategory.set(
-      tx.categoryId,
-      addCents(spentByCategory.get(tx.categoryId) ?? 0, tx.amountCents),
-    );
-  }
+  const breakdown = computeCategoryExpenseBreakdown({
+    categories: params.categories,
+    transactions: params.transactions,
+    merchantRules: params.merchantRules,
+    yearMonth: params.yearMonth,
+  });
+  const spentByCategory = new Map<string, number>(
+    breakdown.slices.map((s) => [s.categoryId, s.amountCents]),
+  );
 
   return expenseCategories
     .map((cat) => {

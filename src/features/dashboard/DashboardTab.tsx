@@ -38,11 +38,14 @@ import {
   computeRealFreeBalanceCents,
   formatIsoDate,
   formatYearMonth,
+  getEffectiveTransactionDate,
+  getYearMonthFromIsoDate,
 } from '../../core/financeEngine';
 import { computeMonthlyInsights } from '../../core/insights';
 import type { SyncedBankCardLimit } from '../../core/invoicePayment';
 import { readBankCardLimitsMap } from '../../core/openFinanceSync';
 import {
+  isDuplicateOfRecurringRule,
   listRecurringRules,
   readRecurringManualStatuses,
   resolveMonthlyRecurringOccurrences,
@@ -208,17 +211,38 @@ export function DashboardTab({
   const isCurrentMonth =
     selectedYM.year === currentYear && selectedYM.month === currentMonth;
 
+  // Remove eventuais lançamentos manuais `isFixed` que são duplicatas de Contas Fixas recorrentes
+  // para que Home e Contas Fixas concordem 100% (nunca somar duplicadas em "A pagar" ou "Fixas pend.")
+  const deduplicatedTransactions = useMemo(() => {
+    const activeExpenseRules = recurringRules.filter(
+      (r) => r.active && r.kind === 'expense',
+    );
+    if (activeExpenseRules.length === 0) return transactions;
+    return transactions.filter((tx) => {
+      if (
+        tx.externalProvider === null &&
+        tx.type === 'expense' &&
+        tx.isFixed &&
+        getYearMonthFromIsoDate(getEffectiveTransactionDate(tx)) === yearMonth &&
+        isDuplicateOfRecurringRule(tx, activeExpenseRules)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [recurringRules, transactions, yearMonth]);
+
   const baseSummary = useMemo(
     () =>
       computeMonthlyFinanceSummary({
         accounts,
         creditCards: cards,
-        transactions,
+        transactions: deduplicatedTransactions,
         bankCardLimits,
         yearMonth,
         today: todayIso,
       }),
-    [accounts, cards, transactions, bankCardLimits, yearMonth, todayIso],
+    [accounts, cards, deduplicatedTransactions, bankCardLimits, yearMonth, todayIso],
   );
 
   // Soma também as Contas Fixas pendentes cadastradas na aba "Contas Fixas" (regras recorrentes)
@@ -263,11 +287,12 @@ export function DashboardTab({
     () =>
       computeMonthlyInsights({
         summary,
-        transactions,
+        transactions: deduplicatedTransactions,
         categories,
+        merchantRules,
         yearMonth,
       }),
-    [summary, transactions, categories, yearMonth],
+    [summary, deduplicatedTransactions, categories, merchantRules, yearMonth],
   );
 
   const categoryBreakdown = useMemo(
@@ -793,15 +818,23 @@ export function DashboardTab({
 
                 <button
                   type="button"
-                  onClick={() =>
-                    onOpenExtractFilter
-                      ? onOpenExtractFilter({
-                          type: 'all',
-                          status: 'pending',
-                          yearMonth,
-                        })
-                      : onNavigate('extrato')
-                  }
+                  onClick={() => {
+                    if (
+                      recurringFixedPendingCents > 0 &&
+                      baseSummary.expensePendingCents === 0 &&
+                      onOpenFixedBills
+                    ) {
+                      onOpenFixedBills();
+                    } else if (onOpenExtractFilter) {
+                      onOpenExtractFilter({
+                        type: 'all',
+                        status: 'pending',
+                        yearMonth,
+                      });
+                    } else {
+                      onNavigate('extrato');
+                    }
+                  }}
                   className="card-surface flex min-h-[96px] flex-col justify-between rounded-3xl p-4 text-left transition-transform active:scale-[0.98]"
                 >
                   <div className="flex items-center justify-between gap-2">

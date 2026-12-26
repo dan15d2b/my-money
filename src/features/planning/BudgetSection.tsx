@@ -5,6 +5,7 @@ import { useDatabase } from '../../context/DatabaseContext';
 import { usePrivacy } from '../../context/PrivacyContext';
 import { formatCentsAsEditable } from '../../core/calculator';
 import { formatCents, parseInputToCents } from '../../core/currency';
+import type { MerchantCategoryRule } from '../../core/merchantRules';
 import { computeBudgetComparison } from '../../core/planningMetrics';
 import { upsertCategory } from '../../database/repositories';
 import type { Category, Transaction } from '../../types/finance';
@@ -12,12 +13,14 @@ import type { Category, Transaction } from '../../types/finance';
 interface BudgetSectionProps {
   categories: readonly Category[];
   transactions: readonly Transaction[];
+  merchantRules?: readonly MerchantCategoryRule[];
   yearMonth: string;
 }
 
 export function BudgetSection({
   categories,
   transactions,
+  merchantRules,
   yearMonth,
 }: BudgetSectionProps) {
   const { db, notifyDataChanged } = useDatabase();
@@ -27,8 +30,14 @@ export function BudgetSection({
   const [budgetInput, setBudgetInput] = useState('');
 
   const comparisons = useMemo(
-    () => computeBudgetComparison({ categories, transactions, yearMonth }),
-    [categories, transactions, yearMonth],
+    () =>
+      computeBudgetComparison({
+        categories,
+        transactions,
+        merchantRules,
+        yearMonth,
+      }),
+    [categories, transactions, merchantRules, yearMonth],
   );
 
   const startEdit = (categoryId: string, currentBudgetCents: number) => {

@@ -124,6 +124,11 @@ function AppShell() {
       setCardsSection('cards');
       setCardsSectionNonce((n) => n + 1);
     }
+    if (next === 'extrato') {
+      // Sempre reseta para "Últimas" ao abrir o Extrato normalmente (evita ficar preso em "Pendentes" vazio)
+      setExtractPreset({ type: 'all', status: 'all' });
+      setExtractPresetNonce((n) => n + 1);
+    }
     setActiveTab(next);
   };
 

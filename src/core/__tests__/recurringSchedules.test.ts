@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Transaction } from '../../types/finance';
 import {
   findLinkedRuleForTransaction,
+  isDuplicateOfRecurringRule,
   resolveMonthlyRecurringOccurrences,
   type RecurringRule,
 } from '../recurringSchedules';
@@ -153,5 +154,130 @@ describe('recurringSchedules.ts — Calendário de Contas Fixas e Confirmação 
     );
     expect(linkedInfo?.rule.id).toBe('rec_salario');
     expect(linkedInfo?.yearMonth).toBe('2026-05');
+  });
+
+  it('TRAVA RÍGIDA: jamais marca conta fixa de mês futuro como paga nem casa "água" com compra aleatória de supermercado (ULTRABOX)', () => {
+    const aguaRule: RecurringRule = {
+      id: 'rec_agua',
+      kind: 'expense',
+      title: 'água',
+      amountCents: 9000,
+      dayOfMonth: 5,
+      accountId: 'acc_sicoob',
+      categoryId: 'cat_contas',
+      active: true,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const ultraboxFeb = makeBankTx({
+      id: 'tx_ultrabox_feb',
+      type: 'card_expense',
+      amountCents: 8797,
+      description: 'ULTRABOX',
+      date: '2026-12-20',
+      dueDate: '2027-02-03',
+      isPaid: true,
+      accountId: null,
+      cardId: 'card_sicoob',
+    });
+
+    // Hoje é 26/12/2026 e estamos olhando Fevereiro/2027
+    const febOccurrences = resolveMonthlyRecurringOccurrences({
+      rules: [aguaRule],
+      transactions: [ultraboxFeb],
+      yearMonth: '2027-02',
+      todayIso: '2026-12-26',
+    });
+
+    expect(febOccurrences[0]?.status).toBe('upcoming');
+    expect(febOccurrences[0]?.matchedBankTransaction).toBeNull();
+
+    // Mesmo no mês atual, uma compra de supermercado no valor parecido NÃO pode baixar "água"!
+    const ultraboxDec = makeBankTx({
+      id: 'tx_ultrabox_dec',
+      type: 'expense',
+      amountCents: 8797,
+      description: 'ULTRABOX SUPERMERCADO',
+      date: '2026-12-03',
+      dueDate: '2026-12-03',
+      isPaid: true,
+      accountId: 'acc_sicoob',
+    });
+    const decOccurrences = resolveMonthlyRecurringOccurrences({
+      rules: [aguaRule],
+      transactions: [ultraboxDec],
+      yearMonth: '2026-12',
+      todayIso: '2026-12-26',
+    });
+    expect(decOccurrences[0]?.status).toBe('overdue');
+    expect(decOccurrences[0]?.matchedBankTransaction).toBeNull();
+
+    // Mas quando vem CAESB (sinônimo de água) na conta vinculada, confirma certinho!
+    const caesbDec = makeBankTx({
+      id: 'tx_caesb_dec',
+      type: 'expense',
+      amountCents: 9850,
+      description: 'DEB AUT CAESB FATURA',
+      date: '2026-12-05',
+      dueDate: '2026-12-05',
+      isPaid: true,
+      accountId: 'acc_sicoob',
+    });
+    const decCaesb = resolveMonthlyRecurringOccurrences({
+      rules: [aguaRule],
+      transactions: [ultraboxDec, caesbDec],
+      yearMonth: '2026-12',
+      todayIso: '2026-12-26',
+    });
+    expect(decCaesb[0]?.status).toBe('confirmed_bank');
+    expect(decCaesb[0]?.matchedBankTransaction?.id).toBe('tx_caesb_dec');
+  });
+
+  it('detecta transações manuais duplicadas de Contas Fixas ignorando acentos e maiúsculas (água vs Água)', () => {
+    const rules: RecurringRule[] = [
+      {
+        id: 'rec_agua',
+        kind: 'expense',
+        title: 'água',
+        amountCents: 9000,
+        dayOfMonth: 5,
+        accountId: 'acc_sicoob',
+        categoryId: 'cat_contas',
+        active: true,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        id: 'rec_emp',
+        kind: 'expense',
+        title: 'Emprestimo Sicoob',
+        amountCents: 42000,
+        dayOfMonth: 12,
+        accountId: 'acc_sicoob',
+        categoryId: 'cat_outros',
+        active: true,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+
+    expect(
+      isDuplicateOfRecurringRule(
+        { description: 'Água', amountCents: 9000, date: '2027-01-05', dueDate: '2027-01-05' },
+        rules,
+      ),
+    ).toBe(true);
+
+    expect(
+      isDuplicateOfRecurringRule(
+        { description: 'Empréstimo Sicoob', amountCents: 42000, date: '2027-01-12', dueDate: '2027-01-12' },
+        rules,
+      ),
+    ).toBe(true);
+
+    expect(
+      isDuplicateOfRecurringRule(
+        { description: 'Aluguel', amountCents: 80000, date: '2026-12-06', dueDate: '2026-12-06' },
+        rules,
+      ),
+    ).toBe(false);
   });
 });

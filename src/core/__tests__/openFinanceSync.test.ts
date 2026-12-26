@@ -611,4 +611,157 @@ describe('openFinanceSync.ts — Sincronização Pluggy + Auto-Categorização +
     expect(pairIn?.type).toBe('transfer');
     expect(pairIn?.amountCents).toBe(40000);
   });
+
+  it('concilia pagamento de fatura cross-bank (Sicoob pagando Nubank/BMG), poupança Intercredis, devolução Pix e nome com letra dobrada', () => {
+    const sicoobPayload: PluggySyncResponse = {
+      mode: 'pluggy_live',
+      itemId: 'item_sicoob',
+      institutionName: 'Sicoob',
+      syncedAt: '2026-12-26T14:00:00.000Z',
+      accounts: [
+        {
+          id: 'ext_sicoob_cc',
+          name: 'Sicoob',
+          type: 'BANK',
+          subtype: 'CHECKING_ACCOUNT',
+          balance: 500.0,
+        },
+      ],
+      transactions: [
+        {
+          id: 'ext_bmg_pay',
+          accountId: 'ext_sicoob_cc',
+          description: 'DÉB.TIT.COMPE EFETIVADO',
+          amount: -1278.8,
+          type: 'DEBIT',
+          date: '2026-12-04',
+          status: 'POSTED',
+        },
+        {
+          id: 'ext_nu_pay',
+          accountId: 'ext_sicoob_cc',
+          description: 'PIX EMITIDO Nu Pagamentos',
+          amount: -256.49,
+          type: 'DEBIT',
+          date: '2026-12-17',
+          status: 'POSTED',
+        },
+        {
+          id: 'ext_poup_in',
+          accountId: 'ext_sicoob_cc',
+          description: 'CRED TRF CC INTERCRE',
+          amount: 100.0,
+          type: 'CREDIT',
+          date: '2026-12-10',
+          status: 'POSTED',
+        },
+        {
+          id: 'ext_poup_out',
+          accountId: 'ext_sicoob_cc',
+          description: 'DÉB.TRANSF.POUPANÇA-INTERCREDIS DANIEL DE BRITO MOREIRA',
+          amount: -100.0,
+          type: 'DEBIT',
+          date: '2026-12-10',
+          status: 'POSTED',
+        },
+        {
+          id: 'ext_devolucao_pix',
+          accountId: 'ext_sicoob_cc',
+          description: 'CRÉDITO DEVOLUÇÃO PIX - Devolução Pix',
+          amount: 25.2,
+          type: 'CREDIT',
+          date: '2026-12-08',
+          status: 'POSTED',
+        },
+      ],
+    };
+
+    const res = mapPluggySyncToLocalEntities({
+      payload: sicoobPayload,
+      existingAccounts: [],
+      existingCards: [
+        {
+          id: 'card_bmg',
+          name: 'BMG MULTI DIG.',
+          creditLimitCents: 130000,
+          closingDay: 1,
+          dueDay: 10,
+          defaultAccountId: null,
+          color: '#F97316',
+          externalProvider: 'pluggy',
+          externalId: 'ext_bmg',
+          lastSyncedAt: null,
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: 'card_gold',
+          name: 'gold',
+          creditLimitCents: 20000,
+          closingDay: 5,
+          dueDay: 18,
+          defaultAccountId: null,
+          color: '#8B5CF6',
+          externalProvider: 'pluggy',
+          externalId: 'ext_gold',
+          lastSyncedAt: null,
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+      existingCategories: baseCategories,
+      existingTransactions: [],
+      existingBankCardLimits: {
+        card_bmg: {
+          cardId: 'card_bmg',
+          creditLimitCents: 130000,
+          usedLimitCents: 123255,
+          availableLimitCents: 6745,
+          billsByMonth: {
+            '2026-12': {
+              dueDate: '2026-12-10',
+              totalAmountCents: 127880,
+              paidAmountCents: 127880,
+              openCents: 0,
+              isPaid: true,
+            },
+          },
+          syncedAt: '2026-12-26T10:00:00.000Z',
+        },
+        card_gold: {
+          cardId: 'card_gold',
+          creditLimitCents: 20000,
+          usedLimitCents: 18600,
+          availableLimitCents: 1400,
+          billsByMonth: {
+            '2026-12': {
+              dueDate: '2026-12-18',
+              totalAmountCents: 25649,
+              paidAmountCents: 25649,
+              openCents: 0,
+              isPaid: true,
+            },
+          },
+          syncedAt: '2026-12-26T10:00:00.000Z',
+        },
+      },
+      ownerFullName: 'Daniell Moreira',
+    });
+
+    const bmgPay = res.newTransactions.find((t) => t.externalId === 'ext_bmg_pay');
+    const nuPay = res.newTransactions.find((t) => t.externalId === 'ext_nu_pay');
+    const poupIn = res.newTransactions.find((t) => t.externalId === 'ext_poup_in');
+    const poupOut = res.newTransactions.find((t) => t.externalId === 'ext_poup_out');
+    const devPix = res.newTransactions.find((t) => t.externalId === 'ext_devolucao_pix');
+
+    expect(bmgPay?.type).toBe('transfer');
+    expect(bmgPay?.cardId).toBe('card_bmg');
+    expect(bmgPay?.amountCents).toBe(-127880);
+
+    expect(nuPay?.type).toBe('transfer');
+    expect(nuPay?.cardId).toBe('card_gold');
+    expect(nuPay?.amountCents).toBe(-25649);
+
+    expect(poupIn?.type).toBe('transfer');
+    expect(poupOut?.type).toBe('transfer');
+    expect(devPix?.type).toBe('transfer');
+  });
 });

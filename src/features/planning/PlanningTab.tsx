@@ -6,6 +6,12 @@ import {
   formatIsoDate,
   formatYearMonth,
 } from '../../core/financeEngine';
+import type { SyncedBankCardLimit } from '../../core/invoicePayment';
+import {
+  readMerchantRules,
+  type MerchantCategoryRule,
+} from '../../core/merchantRules';
+import { readBankCardLimitsMap } from '../../core/openFinanceSync';
 import {
   listAccounts,
   listCategories,
@@ -63,6 +69,10 @@ export function PlanningTab({
   const [categories, setCategories] = useState<Category[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [goals, setGoals] = useState<Goal[]>([]);
+  const [bankCardLimits, setBankCardLimits] = useState<
+    Record<string, SyncedBankCardLimit>
+  >({});
+  const [merchantRules, setMerchantRules] = useState<MerchantCategoryRule[]>([]);
 
   useEffect(() => {
     if (!isReady) return;
@@ -74,13 +84,17 @@ export function PlanningTab({
       listCategories(db),
       listTransactions(db),
       listGoals(db),
-    ]).then(([accs, crds, cats, txs, gls]) => {
+      readBankCardLimitsMap(db),
+      readMerchantRules(db),
+    ]).then(([accs, crds, cats, txs, gls, cardLimits, mRules]) => {
       if (cancelled) return;
       setAccounts(accs);
       setCards(crds);
       setCategories(cats);
       setTransactions(txs);
       setGoals(gls);
+      setBankCardLimits(cardLimits);
+      setMerchantRules(mRules);
     });
 
     return () => {
@@ -97,7 +111,7 @@ export function PlanningTab({
       aria-label="Contas Fixas, Calendário, Metas e Agente IA"
       className="mx-auto flex min-h-full w-full max-w-6xl flex-col justify-between"
     >
-      <div className="flex flex-col gap-3.5 px-4 pt-4 pb-5 lg:px-8">
+      <div className="flex flex-col gap-3.5 px-4 pt-4 pb-24 lg:px-8">
         {/* 4 Sub-abas claras com Contas Fixas em primeiro lugar */}
         <div
           role="tablist"
@@ -162,6 +176,8 @@ export function PlanningTab({
           <>
             <FixedBillsDedicatedSection
               accounts={accounts}
+              cards={cards}
+              bankCardLimits={bankCardLimits}
               categories={categories}
               transactions={transactions}
               yearMonth={yearMonth}
@@ -171,6 +187,7 @@ export function PlanningTab({
             <BudgetSection
               categories={categories}
               transactions={transactions}
+              merchantRules={merchantRules}
               yearMonth={yearMonth}
             />
           </>

@@ -162,14 +162,22 @@ function sanitizeIdPart(raw: string): string {
 const INVOICE_PAYMENT_DESC_RE =
   /\b(pagamento\s+(de\s+|da\s+)?fatura|pagto\s+(de\s+|da\s+)?fatura|fatura\s+(de\s+|do\s+)?cartao|pagamento\s+(de\s+|do\s+)?cartao|pagto\s+cartao|deb(ito)?\s+aut(omatico)?\s+(fatura|cartao))\b/i;
 
-const INTERNAL_TRANSFER_DESC_RE =
-  /\b(resgate\s+aut(omatico)?|aplic(acao)?\s+aut(omatica)?|resg\s+aut|aplic\s+aut|aplicacao\s+(cdb|rdb|poupanca|financeira)|resgate\s+(cdb|rdb|poupanca|financeiro|guardar|caixinha)|guardar\s+dinheiro|dinheiro\s+guardado|caixinha|mesma\s+titularidade|transf(erencia)?\s+entre\s+contas|transf\s+mesma\s+tit)\b/i;
+const CROSS_BANK_INVOICE_CHANNEL_RE =
+  /\b(deb\.?\s*tit\.?\s*compe|tit\.?\s*compe|pagto\.?\s*tit|nu\s+pagamentos|nubank|bmg|ourocard|sicoobcard|brbcard|itaucard|fatura|cartao|boleto)\b/i;
 
-const SELF_TRANSFER_CHANNEL_RE = /\b(pix|ted|doc|transf(?:erencia)?)\b/i;
+const INTERNAL_TRANSFER_DESC_RE =
+  /\b(resgate\s+aut(omatico)?|aplic(acao)?\s+aut(omatica)?|resg\s+aut|aplic\s+aut|aplicacao\s+(cdb|rdb|poupanca|financeira)|resgate\s+(cdb|rdb|poupanca|financeiro|guardar|caixinha)|guardar\s+dinheiro|dinheiro\s+guardado|caixinha|mesma\s+titularidade|transf(erencia)?\s+entre\s+contas|transf\s+mesma\s+tit|cred\s+trf\s+cc|trf\s+cc\s+intercre|deb\.?\s*transf\.?\s*poupanca|transf\.?\s*poupanca|credito\s+devolucao\s+pix|devolucao\s+pix|estorno\s+pix)\b/i;
+
+const SELF_TRANSFER_CHANNEL_RE = /\b(pix|ted|doc|transf(?:erencia)?|trf)\b/i;
+
+function collapseDoubleLetters(word: string): string {
+  return word.replace(/(.)\1+/g, '$1');
+}
 
 /**
  * Detecta se um Pix/TED/Transferência foi feito para o próprio titular da conta,
- * usando dinamicamente o nome + sobrenome cadastrados no perfil do usuário logado.
+ * usando dinamicamente o nome + sobrenome cadastrados no perfil do usuário logado
+ * (com tolerância a letras dobradas como Daniell/Daniel ou Britto/Brito).
  * Multi-usuário: jamais usa nomes fixos no código.
  */
 export function isSelfTransferByOwnerName(
@@ -187,11 +195,12 @@ export function isSelfTransferByOwnerName(
     .filter((w) => w.length >= 3 && !stopWords.has(w));
 
   if (nameTokens.length < 2) return false;
-  const firstName = nameTokens[0];
-  const lastName = nameTokens[nameTokens.length - 1];
+  const firstName = collapseDoubleLetters(nameTokens[0]);
+  const lastName = collapseDoubleLetters(nameTokens[nameTokens.length - 1]);
   if (firstName === lastName) return false;
 
-  return normDesc.includes(firstName) && normDesc.includes(lastName);
+  const collapsedDesc = collapseDoubleLetters(normDesc);
+  return collapsedDesc.includes(firstName) && collapsedDesc.includes(lastName);
 }
 
 function normalizeForMatch(raw: string): string {
@@ -221,6 +230,7 @@ export function mapPluggySyncToLocalEntities(params: {
   existingCards: readonly CreditCard[];
   existingCategories: readonly Category[];
   existingTransactions: readonly Transaction[];
+  existingBankCardLimits?: Readonly<Record<string, SyncedBankCardLimit>>;
   merchantRules?: readonly MerchantCategoryRule[];
   /** Nome completo do titular logado (ex.: "Primeiro Sobrenome") para detectar Pix entre contas próprias. */
   ownerFullName?: string | null;
@@ -231,6 +241,7 @@ export function mapPluggySyncToLocalEntities(params: {
     existingCards,
     existingCategories,
     existingTransactions,
+    existingBankCardLimits = {},
     merchantRules,
     ownerFullName,
   } = params;
@@ -496,6 +507,54 @@ export function mapPluggySyncToLocalEntities(params: {
 
   const matchedCardPaymentTxIds = new Set<string>();
 
+  // Índice de faturas conhecidas de TODOS os cartões (inclusive de outros bancos, ex.: Sicoob pagando fatura do Nubank/BMG!)
+  interface CrossBankBillTarget {
+    cardId: string;
+    yearMonth: string;
+    totalCents: number;
+  }
+  const crossBankBillTargets: CrossBankBillTarget[] = [];
+  const seenBillTarget = new Set<string>();
+  const addBillTarget = (cardId: string, yearMonth: string, totalCents: number) => {
+    if (totalCents < 5000) return; // evita falso positivo em compras pequenas < R$ 50
+    const key = `${cardId}:${yearMonth}:${totalCents}`;
+    if (seenBillTarget.has(key)) return;
+    seenBillTarget.add(key);
+    crossBankBillTargets.push({ cardId, yearMonth, totalCents });
+  };
+
+  const combinedLimits: Record<string, SyncedBankCardLimit> = {
+    ...existingBankCardLimits,
+    ...bankCardLimits,
+  };
+  for (const [cardId, limit] of Object.entries(combinedLimits)) {
+    for (const [ym, bill] of Object.entries(limit.billsByMonth ?? {})) {
+      if (bill.totalAmountCents > 0) {
+        addBillTarget(cardId, ym, bill.totalAmountCents);
+      }
+    }
+    if (limit.currentBillCents && limit.currentBillDueDate) {
+      addBillTarget(
+        cardId,
+        getYearMonthFromIsoDate(limit.currentBillDueDate),
+        limit.currentBillCents,
+      );
+    }
+  }
+  // Soma de compras por cartão/mês já registradas no banco (cobre cartões sem /bills)
+  const cardMonthSum = new Map<string, number>();
+  for (const tx of existingTransactions) {
+    if (tx.type !== 'card_expense' || !tx.cardId) continue;
+    const ym = getYearMonthFromIsoDate(tx.dueDate ?? tx.date);
+    const k = `${tx.cardId}|${ym}`;
+    cardMonthSum.set(k, addCents(cardMonthSum.get(k) ?? 0, tx.amountCents));
+  }
+  for (const [k, sum] of cardMonthSum.entries()) {
+    const [cardId, ym] = k.split('|');
+    if (cardId && ym) addBillTarget(cardId, ym, sum);
+  }
+  const matchedCrossBankBillKeys = new Set<string>();
+
   // Deduplica, repara tipos divergentes de importações antigas e auto-categoriza transações
   const newTransactions: Transaction[] = [];
   const repairedTransactions: Transaction[] = [];
@@ -587,6 +646,25 @@ export function mapPluggySyncToLocalEntities(params: {
           cardsToUpsert[0]?.id ??
           existingCards[0]?.id ??
           null;
+      } else {
+        // Conciliação cross-bank: ex. Sicoob pagando fatura do Nubank (`PIX Nu Pagamentos`) ou BMG (`DÉB.TIT.COMPE`)
+        const txYm = getYearMonthFromIsoDate(txDate);
+        const hasChannelHint = CROSS_BANK_INVOICE_CHANNEL_RE.test(normDesc);
+        const crossMatch = crossBankBillTargets.find((target) => {
+          const tKey = `${target.cardId}:${target.yearMonth}`;
+          if (matchedCrossBankBillKeys.has(tKey)) return false;
+          if (target.yearMonth !== txYm) return false;
+          const diff = Math.abs(target.totalCents - absAmountCents);
+          // Com pista de canal (boleto/DÉB.TIT.COMPE/Nu Pagamentos/BMG): tolerância de R$ 10; sem pista: valor EXATO (±5 centavos)
+          return hasChannelHint ? diff <= 1000 : diff <= 5;
+        });
+        if (crossMatch) {
+          isInvoicePaymentTransfer = true;
+          linkedInvoiceCardId = crossMatch.cardId;
+          matchedCrossBankBillKeys.add(
+            `${crossMatch.cardId}:${crossMatch.yearMonth}`,
+          );
+        }
       }
     }
 
@@ -1199,6 +1277,7 @@ export async function syncPluggyItemIntoDatabase(
     existingCards: cards,
     existingCategories: categories,
     existingTransactions: transactions,
+    existingBankCardLimits: existingLimits,
     merchantRules,
     ownerFullName,
   });

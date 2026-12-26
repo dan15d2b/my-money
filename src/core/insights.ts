@@ -3,11 +3,13 @@ import type {
   MonthlyFinanceSummary,
   Transaction,
 } from '../types/finance';
+import { computeCategoryExpenseBreakdown } from './autoCategorizer';
 import { addCents, formatCents } from './currency';
 import {
   getEffectiveTransactionDate,
   getYearMonthFromIsoDate,
 } from './financeEngine';
+import type { MerchantCategoryRule } from './merchantRules';
 
 export type InsightSeverity = 'positive' | 'warning' | 'negative' | 'info';
 
@@ -23,6 +25,7 @@ export interface ComputeInsightsInput {
   summary: MonthlyFinanceSummary;
   transactions: readonly Transaction[];
   categories: readonly Category[];
+  merchantRules?: readonly MerchantCategoryRule[];
   yearMonth: string;
 }
 
@@ -30,7 +33,7 @@ export function computeMonthlyInsights(
   input: ComputeInsightsInput,
 ): FinancialInsight[] {
   const insights: FinancialInsight[] = [];
-  const { summary, transactions, categories, yearMonth } = input;
+  const { summary, transactions, categories, merchantRules, yearMonth } = input;
 
   // 1. Alerta prioritário de Cheque Especial e Juros
   if (summary.totalOverdraftUsedCents > 0) {
@@ -54,25 +57,22 @@ export function computeMonthlyInsights(
     0,
   );
 
-  // 2. Maior categoria de gasto do mês
+  // 2. Maior categoria de gasto do mês (usa exatamente o mesmo motor do gráfico da Home)
   if (totalExpenseCents > 0) {
-    const categoryTotals = new Map<string, number>();
-    for (const tx of monthExpenses) {
-      const key = tx.categoryId ?? '__uncategorized__';
-      categoryTotals.set(key, addCents(categoryTotals.get(key) ?? 0, tx.amountCents));
-    }
-
-    let topCatId = '__uncategorized__';
-    let topCents = 0;
-    for (const [catId, cents] of categoryTotals.entries()) {
-      if (cents > topCents) {
-        topCatId = catId;
-        topCents = cents;
-      }
-    }
-
+    const breakdown = computeCategoryExpenseBreakdown({
+      categories,
+      transactions,
+      yearMonth,
+      merchantRules,
+    });
+    const topSlice = [...breakdown.slices].sort(
+      (a, b) => b.amountCents - a.amountCents,
+    )[0];
+    const topCents = topSlice?.amountCents ?? 0;
     const catName =
-      categories.find((c) => c.id === topCatId)?.name ?? 'Sem categoria';
+      topSlice?.categoryId === '__indefinido__'
+        ? 'Sem categoria'
+        : (topSlice?.name ?? 'Sem categoria');
     const sharePercent = Math.round((topCents * 100) / totalExpenseCents);
 
     insights.push({

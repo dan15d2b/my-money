@@ -18,6 +18,9 @@ import {
   getYearMonthFromIsoDate,
 } from '../../core/financeEngine';
 import {
+  extractMerchantKey,
+} from '../../core/merchantRules';
+import {
   findLinkedRuleForTransaction,
   linkTransactionToRecurringRule,
   saveRecurringRules,
@@ -176,9 +179,17 @@ export function LinkBankTransactionModal({
     setIsBusy(true);
     setErrorMsg(null);
     try {
-      await linkTransactionToRecurringRule(db, rule.id, targetYm, transaction.id);
+      const learnedPattern = extractMerchantKey(transaction.description);
+      await linkTransactionToRecurringRule(
+        db,
+        rule.id,
+        targetYm,
+        transaction.id,
+        learnedPattern,
+      );
 
-      // Herda a categoria da conta fixa/salário e marca como fixa para manter tudo coerente
+      // Herda a categoria da conta fixa/salário SEM marcar isFixed: true na transação bancária
+      // (a conta já está na lista de Contas Fixas via regra recorrente — marcar isFixed duplicaria!).
       const nextCatId = transaction.categoryId ?? rule.categoryId;
       const chosenCat = nextCatId
         ? categories.find((c) => c.id === nextCatId)
@@ -186,16 +197,14 @@ export function LinkBankTransactionModal({
       await upsertTransaction(db, {
         ...transaction,
         categoryId: nextCatId,
-        isFixed: true,
+        isFixed: false,
         isPaid: true,
         isEssential: chosenCat?.isEssential ?? transaction.isEssential,
       });
 
       notifyDataChanged();
       onLinked?.(
-        `Vinculado a "${rule.title}" (${formatYmLabel(targetYm)}) e marcado como ${
-          isIncome ? 'recebido' : 'pago'
-        }!`,
+        `Vinculado a "${rule.title}" (${formatYmLabel(targetYm)}) e memorizado para os próximos meses!`,
       );
       onClose();
     } catch (err: unknown) {
@@ -221,6 +230,7 @@ export function LinkBankTransactionModal({
     setErrorMsg(null);
     try {
       const ruleId = `rec_${direction}_${Date.now().toString(36)}`;
+      const learnedPattern = extractMerchantKey(transaction.description);
       const newRule: RecurringRule = {
         id: ruleId,
         kind: direction,
@@ -231,6 +241,7 @@ export function LinkBankTransactionModal({
         categoryId: transaction.categoryId,
         active: true,
         linkedTxByMonth: { [targetYm]: transaction.id },
+        ...(learnedPattern.length >= 3 ? { matchPattern: learnedPattern } : {}),
         createdAt: new Date().toISOString(),
       };
 
@@ -250,7 +261,7 @@ export function LinkBankTransactionModal({
       await saveRecurringRules(db, [newRule, ...cleanedOthers]);
       await upsertTransaction(db, {
         ...transaction,
-        isFixed: true,
+        isFixed: false,
         isPaid: true,
       });
 

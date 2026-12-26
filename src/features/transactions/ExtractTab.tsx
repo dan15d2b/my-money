@@ -25,6 +25,9 @@ import {
 import {
   findLinkedRuleForTransaction,
   listRecurringRules,
+  readRecurringManualStatuses,
+  resolveMonthlyRecurringOccurrences,
+  setRecurringManualStatus,
   type RecurringRule,
 } from '../../core/recurringSchedules';
 import {
@@ -86,6 +89,9 @@ export function ExtractTab({
   const [categories, setCategories] = useState<Category[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [recurringRules, setRecurringRules] = useState<RecurringRule[]>([]);
+  const [recurringManualStatuses, setRecurringManualStatuses] = useState<
+    Record<string, boolean>
+  >({});
   const [merchantRules, setMerchantRules] = useState<MerchantCategoryRule[]>([]);
   const [bankConnections, setBankConnections] = useState<
     OpenFinanceConnectionRecord[]
@@ -120,6 +126,8 @@ export function ExtractTab({
     }
     if (presetFilter.type && presetFilter.type !== 'all') {
       setShowAdvancedFilters(true);
+    } else if (presetFilter.type === 'all') {
+      setShowAdvancedFilters(false);
     }
   }, [presetFilter, presetNonce]);
 
@@ -134,8 +142,9 @@ export function ExtractTab({
       listTransactions(db),
       readOpenFinanceConnections(db),
       listRecurringRules(db),
+      readRecurringManualStatuses(db),
       readMerchantRules(db),
-    ]).then(([accs, crds, cats, txs, conns, rules, mRules]) => {
+    ]).then(([accs, crds, cats, txs, conns, rules, recStatuses, mRules]) => {
       if (cancelled) return;
       setAccounts(accs);
       setCards(crds);
@@ -143,6 +152,7 @@ export function ExtractTab({
       setTransactions(txs);
       setBankConnections(conns);
       setRecurringRules(rules);
+      setRecurringManualStatuses(recStatuses);
       setMerchantRules(mRules);
 
       // Se o mês atual ainda não tem lançamentos mas existem movimentações em outro mês
@@ -178,10 +188,24 @@ export function ExtractTab({
   const isCurrentMonth =
     selectedYM.year === currentYear && selectedYM.month === currentMonth;
 
-  const accountMap = useMemo(
-    () => new Map(accounts.map((a) => [a.id, a.name])),
-    [accounts],
-  );
+  const accountMap = useMemo(() => {
+    const nameCounts = new Map<string, number>();
+    for (const a of accounts) {
+      nameCounts.set(a.name, (nameCounts.get(a.name) ?? 0) + 1);
+    }
+    return new Map(
+      accounts.map((a) => {
+        const dup = (nameCounts.get(a.name) ?? 0) > 1;
+        const suffix =
+          a.type === 'savings'
+            ? ' (Poupança)'
+            : a.type === 'wallet'
+              ? ' (Carteira)'
+              : ' (Corrente)';
+        return [a.id, dup ? `${a.name}${suffix}` : a.name];
+      }),
+    );
+  }, [accounts]);
   const cardMap = useMemo(
     () => new Map(cards.map((c) => [c.id, c.name])),
     [cards],
@@ -220,7 +244,9 @@ export function ExtractTab({
           if (getYearMonthFromIsoDate(effDate) !== yearMonth) return false;
         }
 
-        const effectivelyPaid = tx.isPaid || tx.externalProvider === 'pluggy';
+        const effectivelyPaid =
+          tx.isPaid ||
+          (tx.externalProvider === 'pluggy' && tx.type !== 'card_expense');
         if (statusFilter === 'paid' && !effectivelyPaid) return false;
         if (statusFilter === 'pending' && effectivelyPaid) return false;
 
@@ -275,6 +301,43 @@ export function ExtractTab({
     cardMap,
     categoryMap,
   ]);
+
+  const pendingFixedOccurrences = useMemo(() => {
+    if (statusFilter !== 'pending' || showAllMonths) return [];
+    const activeExpenseRules = recurringRules.filter(
+      (r) => r.active && r.kind === 'expense',
+    );
+    if (activeExpenseRules.length === 0) return [];
+    return resolveMonthlyRecurringOccurrences({
+      rules: activeExpenseRules,
+      transactions,
+      yearMonth,
+      todayIso,
+      manualConfirmedKeys: recurringManualStatuses,
+    }).filter(
+      (occ) =>
+        occ.status !== 'confirmed_bank' && occ.status !== 'confirmed_manual',
+    );
+  }, [
+    recurringManualStatuses,
+    recurringRules,
+    showAllMonths,
+    statusFilter,
+    todayIso,
+    transactions,
+    yearMonth,
+  ]);
+
+  const handleMarkPendingRulePaid = async (ruleId: string, title: string) => {
+    const next = await setRecurringManualStatus(db, ruleId, yearMonth, true);
+    setRecurringManualStatuses(next);
+    notifyDataChanged();
+    const msg = `Conta fixa "${title}" marcada como paga!`;
+    setPaidToast(msg);
+    window.setTimeout(() => {
+      setPaidToast((current) => (current === msg ? null : current));
+    }, 2600);
+  };
 
   const totals = useMemo(() => {
     let incomeCents = 0;
@@ -677,7 +740,7 @@ export function ExtractTab({
                 <option value="all">Todas</option>
                 {accounts.map((a) => (
                   <option key={a.id} value={`acc:${a.id}`}>
-                    Conta: {a.name}
+                    Conta: {accountMap.get(a.id) ?? a.name}
                   </option>
                 ))}
                 {cards.map((c) => (
@@ -762,8 +825,82 @@ export function ExtractTab({
         </div>
       </div>
 
+      {/* Contas Fixas pendentes quando filtrando Pendentes (nunca esconde os valores de "A pagar" da Home!) */}
+      {pendingFixedOccurrences.length > 0 && (
+        <div
+          className="card-surface flex flex-col gap-2 rounded-[26px] border p-4"
+          style={{ borderColor: 'var(--color-warning)' }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-ink">
+              Contas Fixas a pagar ({pendingFixedOccurrences.length})
+            </h2>
+            <span
+              className="tabular-money text-xs font-bold"
+              style={{ color: 'var(--color-warning)' }}
+            >
+              {formatCents(
+                pendingFixedOccurrences.reduce(
+                  (s, o) => addCents(s, o.rule.amountCents),
+                  0,
+                ),
+              )}
+            </span>
+          </div>
+          <ul className="flex flex-col gap-2">
+            {pendingFixedOccurrences.map((occ) => (
+              <li
+                key={occ.rule.id}
+                className="flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5"
+                style={{ backgroundColor: 'var(--color-bg-app)' }}
+              >
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-bold text-ink">
+                    {occ.rule.title}
+                  </p>
+                  <p className="text-[10px] text-muted">
+                    Vence dia {String(occ.day).padStart(2, '0')} ·{' '}
+                    {occ.status === 'overdue'
+                      ? 'Vencida'
+                      : occ.status === 'due_today'
+                        ? 'Vence hoje'
+                        : 'A vencer'}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <span
+                    className={`tabular-money text-xs font-bold text-ink ${
+                      isHidden ? 'select-none blur-sm' : ''
+                    }`}
+                  >
+                    {formatCents(occ.rule.amountCents)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleMarkPendingRulePaid(
+                        occ.rule.id,
+                        occ.rule.title,
+                      )
+                    }
+                    className="rounded-full px-3 py-1 text-[11px] font-bold"
+                    style={{
+                      backgroundColor: 'var(--color-positive-soft)',
+                      color: 'var(--color-positive)',
+                    }}
+                  >
+                    Dar baixa
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* Lista unificada estilo Movimentações de Banco com divisores sutis */}
-      {filteredTransactions.length === 0 ? (
+      {filteredTransactions.length === 0 &&
+      pendingFixedOccurrences.length === 0 ? (
         <div className="card-surface flex flex-col items-center rounded-[26px] px-5 py-8 text-center">
           <p className="text-sm font-bold text-ink">
             Nenhuma movimentação encontrada
@@ -813,7 +950,7 @@ export function ExtractTab({
             </button>
           </div>
         </div>
-      ) : (
+      ) : filteredTransactions.length > 0 ? (
         <div className="card-surface overflow-hidden rounded-[26px]">
           <div className="flex items-center justify-between px-4 pt-4 pb-2">
             <h2 className="text-sm font-bold text-ink">Movimentações</h2>
@@ -872,7 +1009,7 @@ export function ExtractTab({
             })}
           </div>
         </div>
-      )}
+      ) : null}
       <CategorizeTransactionModal
         transaction={categorizingTx}
         categories={categories}
