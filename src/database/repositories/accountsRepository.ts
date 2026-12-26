@@ -39,11 +39,23 @@ export async function upsertAccount(
   assertIntegerCents(account.overdraftLimitCents, 'overdraftLimitCents');
 
   await db.run(
-    `INSERT OR REPLACE INTO accounts (
+    `INSERT INTO accounts (
       id, name, type, initial_balance_cents, overdraft_limit_cents,
       overdraft_rate_monthly, color, icon, archived,
       external_provider, external_id, last_synced_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      type = excluded.type,
+      initial_balance_cents = excluded.initial_balance_cents,
+      overdraft_limit_cents = excluded.overdraft_limit_cents,
+      overdraft_rate_monthly = excluded.overdraft_rate_monthly,
+      color = excluded.color,
+      icon = excluded.icon,
+      archived = excluded.archived,
+      external_provider = excluded.external_provider,
+      external_id = excluded.external_id,
+      last_synced_at = excluded.last_synced_at`,
     [
       account.id,
       account.name,

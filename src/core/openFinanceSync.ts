@@ -26,7 +26,11 @@ import {
   inferCategoryFromMerchant,
 } from './autoCategorizer';
 import { addCents, subtractCents } from './currency';
-import { computeCardInvoiceDueDate, getYearMonthFromIsoDate } from './financeEngine';
+import {
+  computeCardInvoiceDueDate,
+  getYearMonthFromIsoDate,
+  parseInstallmentFromDescription,
+} from './financeEngine';
 import type {
   SyncedBankCardBill,
   SyncedBankCardLimit,
@@ -608,18 +612,22 @@ export function mapPluggySyncToLocalEntities(params: {
         })()
       : txDate;
 
+    const fallbackInstallment = isCard
+      ? parseInstallmentFromDescription(txPayload.description || '', txDate)
+      : null;
+
     const resolvedInstallmentCurrent =
       isCard &&
       typeof txPayload.creditCardMetadata?.installmentNumber === 'number' &&
       txPayload.creditCardMetadata.installmentNumber >= 1
         ? Math.round(txPayload.creditCardMetadata.installmentNumber)
-        : null;
+        : (fallbackInstallment?.current ?? null);
     const resolvedInstallmentTotal =
       isCard &&
       typeof txPayload.creditCardMetadata?.totalInstallments === 'number' &&
       txPayload.creditCardMetadata.totalInstallments > 1
         ? Math.round(txPayload.creditCardMetadata.totalInstallments)
-        : null;
+        : (fallbackInstallment?.total ?? null);
 
     // Conciliação automática: se um débito da conta bancária é pagamento de fatura de cartão,
     // converte em `transfer` negativo vinculado ao cartão (debita da conta SEM duplicar gasto nos gráficos!)
@@ -704,6 +712,7 @@ export function mapPluggySyncToLocalEntities(params: {
           ? billPaidByBillId.get(cardBillId)!
           : existingTx.isPaid
         : true;
+      const nextAccountId = isCard ? null : localAccountId;
       const nextCardId = isCard
         ? localCardId
         : isInvoicePaymentTransfer
@@ -718,6 +727,7 @@ export function mapPluggySyncToLocalEntities(params: {
       if (
         existingTx.type !== resolvedType ||
         existingTx.amountCents !== effectiveAmountCents ||
+        existingTx.accountId !== nextAccountId ||
         existingTx.cardId !== nextCardId ||
         existingTx.dueDate !== nextDueDate ||
         existingTx.installmentCurrent !== nextInstallmentCurrent ||
@@ -728,6 +738,7 @@ export function mapPluggySyncToLocalEntities(params: {
           ...existingTx,
           type: resolvedType,
           amountCents: effectiveAmountCents,
+          accountId: nextAccountId,
           cardId: nextCardId,
           dueDate: nextDueDate,
           installmentCurrent: nextInstallmentCurrent,

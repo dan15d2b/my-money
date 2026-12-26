@@ -31,9 +31,16 @@ export async function upsertCategory(
   assertIntegerCents(category.monthlyBudgetCents, 'monthlyBudgetCents');
 
   await db.run(
-    `INSERT OR REPLACE INTO categories (
+    `INSERT INTO categories (
       id, name, type, is_essential, icon, color, monthly_budget_cents
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      type = excluded.type,
+      is_essential = excluded.is_essential,
+      icon = excluded.icon,
+      color = excluded.color,
+      monthly_budget_cents = excluded.monthly_budget_cents`,
     [
       category.id,
       category.name,

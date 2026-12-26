@@ -311,6 +311,7 @@ export function FixedBillsDedicatedSection({
         transactions,
         yearMonth,
         syncedLimit,
+        { todayIso },
       );
       const bankPaymentTx = transactions.find(
         (tx) =>
@@ -329,7 +330,7 @@ export function FixedBillsDedicatedSection({
         isPaid,
       };
     });
-  }, [bankCardLimits, cards, transactions, yearMonth]);
+  }, [bankCardLimits, cards, todayIso, transactions, yearMonth]);
 
   const handleCleanDuplicateLegacyTxs = async () => {
     if (duplicateLegacyTxs.length === 0 || isCleaningDuplicates) return;
@@ -1180,7 +1181,9 @@ export function FixedBillsDedicatedSection({
                                 className="font-semibold"
                                 style={{ color: 'var(--color-projection)' }}
                               >
-                                Aberta ({formatCents(inv.openCents)})
+                                {inv.estimateLabel
+                                  ? `${inv.estimateLabel}`
+                                  : `Aberta (${formatCents(inv.openCents)})`}
                               </span>
                             ) : isPaid ? (
                               <span
@@ -1188,6 +1191,13 @@ export function FixedBillsDedicatedSection({
                                 style={{ color: 'var(--color-positive)' }}
                               >
                                 Paga no banco
+                              </span>
+                            ) : (inv.historicalAverageCents ?? 0) > 0 ? (
+                              <span>
+                                Sem lançamentos ainda · Média ~
+                                {isHidden
+                                  ? '•••'
+                                  : formatCents(inv.historicalAverageCents ?? 0)}
                               </span>
                             ) : (
                               <span>Zerada neste mês</span>

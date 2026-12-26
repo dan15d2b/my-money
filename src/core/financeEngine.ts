@@ -178,16 +178,320 @@ export function computeCardInvoiceDueDate(
   return formatIsoDate(dueYM.year, dueYM.month, dueDay);
 }
 
+export interface ParsedInstallmentInfo {
+  current: number;
+  total: number;
+}
+
+export interface ProjectedCardInstallment {
+  id: string;
+  sourceTransactionId: string;
+  cardId: string;
+  description: string;
+  amountCents: number;
+  date: string;
+  dueDate: string;
+  categoryId: string | null;
+  installmentCurrent: number;
+  installmentTotal: number;
+  isProjected: true;
+}
+
+export interface CardInvoiceComputeOptions {
+  todayIso?: string;
+}
+
+/**
+ * Extrai número da parcela (ex.: "02/06", "PARC 3/10", "(4/12)", "PARCELA 1 DE 5")
+ * da descrição de uma compra no cartão quando o banco não envia `creditCardMetadata`.
+ * Ignora datas (ex.: "26/12/2026" ou "dia 05/12") para evitar falsos positivos.
+ */
+export function parseInstallmentFromDescription(
+  description: string,
+  txDate?: string,
+): ParsedInstallmentInfo | null {
+  if (!description) return null;
+
+  let txDay: number | null = null;
+  let txMonth: number | null = null;
+  if (txDate && /^\d{4}-\d{2}-\d{2}/.test(txDate)) {
+    txMonth = Number.parseInt(txDate.slice(5, 7), 10);
+    txDay = Number.parseInt(txDate.slice(8, 10), 10);
+  }
+
+  // 1) Formato explícito com palavra "parc" / "parcela": aceita "PARC 02/06" ou "PARCELA 2 DE 6"
+  const explicitRe =
+    /\bparc(?:ela)?\.?\s*\(?(\d{1,2})\s*(?:\/|de)\s*(\d{1,2})\)?(?!\s*\/\s*\d)/i;
+  const explicitMatch = explicitRe.exec(description);
+  if (explicitMatch) {
+    const current = Number.parseInt(explicitMatch[1], 10);
+    const total = Number.parseInt(explicitMatch[2], 10);
+    if (
+      Number.isFinite(current) &&
+      Number.isFinite(total) &&
+      current >= 1 &&
+      total >= 2 &&
+      total <= 48 &&
+      current <= total
+    ) {
+      return { current, total };
+    }
+  }
+
+  // 2) Formato compacto "02/06" ou "(2/12)" sem data completa nem prefixo de data
+  const compactRe =
+    /(?<![/\d])(\(?\s*(\d{1,2})\s*\/\s*(\d{1,2})\s*\)?)(?![/\d])/g;
+  let match: RegExpExecArray | null;
+  while ((match = compactRe.exec(description)) !== null) {
+    const current = Number.parseInt(match[2], 10);
+    const total = Number.parseInt(match[3], 10);
+    if (
+      !Number.isFinite(current) ||
+      !Number.isFinite(total) ||
+      current < 1 ||
+      total < 2 ||
+      total > 48 ||
+      current > total
+    ) {
+      continue;
+    }
+
+    // Rejeita se precedido por palavra de data ("dia 05/12", "em 05/12", "data 05/12")
+    const before = description.slice(Math.max(0, match.index - 12), match.index);
+    if (/\b(dia|em|data)\s*$/i.test(before)) {
+      continue;
+    }
+
+    // Rejeita se parecer exatamente o dia/mês da própria compra (ex.: "UBER 05/12" em 2026-12-05)
+    if (
+      txMonth !== null &&
+      txDay !== null &&
+      total === txMonth &&
+      Math.abs(current - txDay) <= 2
+    ) {
+      continue;
+    }
+
+    return { current, total };
+  }
+
+  return null;
+}
+
+function stripInstallmentSuffix(description: string): string {
+  return description
+    .replace(
+      /\s*(?:\bparc(?:ela)?\.?\s*)?\(?\s*\d{1,2}\s*(?:\/|de)\s*\d{1,2}\s*\)?/gi,
+      '',
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeInstallmentMerchantKey(description: string): string {
+  return stripInstallmentSuffix(description)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function yearMonthToIndex(ym: string): number {
+  const [yStr, mStr] = ym.split('-');
+  const y = Number.parseInt(yStr ?? '0', 10);
+  const m = Number.parseInt(mStr ?? '1', 10);
+  return y * 12 + (m - 1);
+}
+
+function resolveTxInstallmentInfo(tx: Transaction): ParsedInstallmentInfo | null {
+  if (
+    typeof tx.installmentCurrent === 'number' &&
+    typeof tx.installmentTotal === 'number' &&
+    tx.installmentCurrent >= 1 &&
+    tx.installmentTotal >= 2 &&
+    tx.installmentCurrent <= tx.installmentTotal
+  ) {
+    return {
+      current: tx.installmentCurrent,
+      total: tx.installmentTotal,
+    };
+  }
+  return parseInstallmentFromDescription(tx.description, tx.date);
+}
+
+/**
+ * Projeta parcelas futuras virtuais (sem gravar linhas falsas no banco) a partir
+ * de compras parceladas do cartão (Open Finance ou manuais) para um mês-alvo `targetYearMonth`.
+ * Evita duplicidade automaticamente se o banco já lançou a parcela real naquele mês.
+ */
+export function projectFutureCardInstallments(
+  card: CreditCard,
+  transactions: readonly Transaction[],
+  targetYearMonth: string,
+): ProjectedCardInstallment[] {
+  const targetIdx = yearMonthToIndex(targetYearMonth);
+  const cardTxs = transactions.filter(
+    (tx) => tx.type === 'card_expense' && tx.cardId === card.id,
+  );
+  if (cardTxs.length === 0) return [];
+
+  // Indexa o que já existe REALMENTE no mês-alvo para jamais duplicar
+  const realTargetTxs = cardTxs.filter(
+    (tx) => getYearMonthFromIsoDate(getEffectiveTransactionDate(tx)) === targetYearMonth,
+  );
+  const realTargetGroupIds = new Set(
+    realTargetTxs.map((t) => t.installmentGroupId).filter((g): g is string => Boolean(g)),
+  );
+
+  // Agrupa cadeias de parcelamento pelo identificador do grupo ou estabelecimento + total + valor aproximado
+  interface ChainLatest {
+    tx: Transaction;
+    info: ParsedInstallmentInfo;
+    invoiceYm: string;
+    invoiceIdx: number;
+    merchantKey: string;
+  }
+  const latestByChain = new Map<string, ChainLatest>();
+
+  for (const tx of cardTxs) {
+    const info = resolveTxInstallmentInfo(tx);
+    if (!info) continue;
+    const invoiceYm = getYearMonthFromIsoDate(getEffectiveTransactionDate(tx));
+    const invoiceIdx = yearMonthToIndex(invoiceYm);
+    const merchantKey = normalizeInstallmentMerchantKey(tx.description);
+    const amountBucket = Math.round(tx.amountCents / 200); // tolerância ~R$ 2,00
+    const chainKey = tx.installmentGroupId
+      ? `grp:${tx.installmentGroupId}`
+      : `desc:${merchantKey}|${info.total}|${amountBucket}`;
+
+    const prev = latestByChain.get(chainKey);
+    if (
+      !prev ||
+      info.current > prev.info.current ||
+      (info.current === prev.info.current && invoiceIdx > prev.invoiceIdx)
+    ) {
+      latestByChain.set(chainKey, {
+        tx,
+        info,
+        invoiceYm,
+        invoiceIdx,
+        merchantKey,
+      });
+    }
+  }
+
+  const [targetYearStr, targetMonthStr] = targetYearMonth.split('-');
+  const targetYear = Number.parseInt(targetYearStr ?? '2026', 10);
+  const targetMonth = Number.parseInt(targetMonthStr ?? '1', 10);
+  const targetDueDate = formatIsoDate(targetYear, targetMonth, card.dueDay);
+
+  const projected: ProjectedCardInstallment[] = [];
+
+  for (const chain of latestByChain.values()) {
+    if (chain.info.current >= chain.info.total) continue;
+    const diffMonths = targetIdx - chain.invoiceIdx;
+    if (diffMonths <= 0) continue;
+
+    const nextCurrent = chain.info.current + diffMonths;
+    if (nextCurrent > chain.info.total) continue;
+
+    if (
+      chain.tx.installmentGroupId &&
+      realTargetGroupIds.has(chain.tx.installmentGroupId)
+    ) {
+      continue;
+    }
+
+    // Verifica se o banco já lançou a parcela real no mês-alvo
+    const alreadyPosted = realTargetTxs.some((realTx) => {
+      const amountClose = Math.abs(realTx.amountCents - chain.tx.amountCents) <= 200;
+      if (!amountClose) return false;
+      const realKey = normalizeInstallmentMerchantKey(realTx.description);
+      if (realKey && chain.merchantKey && realKey === chain.merchantKey) {
+        return true;
+      }
+      const realInfo = resolveTxInstallmentInfo(realTx);
+      return Boolean(
+        realInfo &&
+          realInfo.current === nextCurrent &&
+          realInfo.total === chain.info.total,
+      );
+    });
+    if (alreadyPosted) continue;
+
+    const cleanBase =
+      stripInstallmentSuffix(chain.tx.description) || chain.tx.description;
+
+    projected.push({
+      id: `proj_${chain.tx.id}_${nextCurrent}_of_${chain.info.total}`,
+      sourceTransactionId: chain.tx.id,
+      cardId: card.id,
+      description: `${cleanBase} (${nextCurrent}/${chain.info.total})`,
+      amountCents: chain.tx.amountCents,
+      date: chain.tx.date,
+      dueDate: targetDueDate,
+      categoryId: chain.tx.categoryId,
+      installmentCurrent: nextCurrent,
+      installmentTotal: chain.info.total,
+      isProjected: true,
+    });
+  }
+
+  return projected.sort((a, b) => b.amountCents - a.amountCents);
+}
+
+/**
+ * Calcula a média mensal histórica (últimas até 3 faturas não-zeradas anteriores a `yearMonth`)
+ * para dar ao usuário uma referência visual de quanto costuma fechar a fatura do cartão.
+ */
+function computeHistoricalCardAverageCents(
+  card: CreditCard,
+  transactions: readonly Transaction[],
+  yearMonth: string,
+  syncedLimit?: SyncedBankCardLimit | null,
+): number {
+  const monthTotals = new Map<string, number>();
+
+  for (const tx of transactions) {
+    if (tx.type !== 'card_expense' || tx.cardId !== card.id) continue;
+    const ym = getYearMonthFromIsoDate(getEffectiveTransactionDate(tx));
+    if (ym >= yearMonth) continue;
+    monthTotals.set(ym, addCents(monthTotals.get(ym) ?? 0, tx.amountCents));
+  }
+
+  if (syncedLimit?.billsByMonth) {
+    for (const [ym, bill] of Object.entries(syncedLimit.billsByMonth)) {
+      if (ym >= yearMonth || bill.totalAmountCents <= 0) continue;
+      monthTotals.set(ym, bill.totalAmountCents);
+    }
+  }
+
+  const recentValues = Array.from(monthTotals.entries())
+    .filter(([, val]) => val > 0)
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .slice(0, 3)
+    .map(([, val]) => val);
+
+  if (recentValues.length === 0) return 0;
+  const sum = recentValues.reduce((acc, v) => addCents(acc, v), 0);
+  return Math.round(sum / recentValues.length);
+}
+
 /**
  * Calcula o resumo da fatura de um cartão em um determinado mês (YYYY-MM).
- * Quando o cartão é conectado via Open Finance e o banco informou a fatura oficial
- * (via `/bills` ou `balance` do ciclo atual), prioriza o valor oficial do banco.
+ * - Prioriza faturas oficiais do banco (`/bills` ou ciclo atual) quando conectado via Open Finance.
+ * - Projeta parcelas futuras automaticamente para os próximos meses (sem duplicar lançamentos reais).
+ * - Para o próximo ciclo em aberto (quando o mês atual já foi pago e o banco ainda não fechou/enviou
+ *   a próxima fatura), estima o valor em aberto a partir do limite comprometido no banco.
  */
 export function computeCardInvoiceForMonth(
   card: CreditCard,
   transactions: readonly Transaction[],
   yearMonth: string,
   syncedLimit?: SyncedBankCardLimit | null,
+  options?: CardInvoiceComputeOptions,
 ): CardInvoiceSummary {
   let totalCents = 0;
   let paidCents = 0;
@@ -212,6 +516,20 @@ export function computeCardInvoiceForMonth(
     transactionCount += 1;
   }
 
+  const postedOpenCents = Math.max(0, totalCents - paidCents);
+  const projectedItems = projectFutureCardInstallments(card, transactions, yearMonth);
+  const projectedInstallmentsCents = projectedItems.reduce(
+    (sum, item) => addCents(sum, item.amountCents),
+    0,
+  );
+  const projectedInstallmentsCount = projectedItems.length;
+  const historicalAverageCents = computeHistoricalCardAverageCents(
+    card,
+    transactions,
+    yearMonth,
+    syncedLimit,
+  );
+
   if (syncedLimit && card.externalProvider === 'pluggy') {
     const officialBill = syncedLimit.billsByMonth?.[yearMonth];
     if (officialBill) {
@@ -232,6 +550,13 @@ export function computeCardInvoiceForMonth(
         paidCents: billPaid,
         openCents: billOpen,
         transactionCount,
+        projectedInstallmentsCents: 0,
+        projectedInstallmentsCount: 0,
+        estimatedUnbilledCents: 0,
+        historicalAverageCents,
+        isEstimated: false,
+        estimateLabel: null,
+        status: billOpen > 0 ? 'closed_open' : billPaid > 0 ? 'paid' : 'empty',
       };
     }
 
@@ -243,31 +568,202 @@ export function computeCardInvoiceForMonth(
       typeof syncedLimit.currentBillCents === 'number' &&
       Number.isFinite(syncedLimit.currentBillCents)
     ) {
+      const knownOpenCents = addCents(postedOpenCents, projectedInstallmentsCents);
       const bankOpen = addCents(
         Math.max(0, syncedLimit.currentBillCents),
         manualOpenAfterSyncCents,
       );
-      const bankTotal = Math.max(totalCents, addCents(bankOpen, paidCents));
+      const effectiveOpen = Math.max(bankOpen, knownOpenCents);
+      const estimatedUnbilledCents = Math.max(0, effectiveOpen - knownOpenCents);
+      const bankTotal = Math.max(
+        addCents(totalCents, projectedInstallmentsCents),
+        addCents(effectiveOpen, paidCents),
+      );
+      const isEstimated =
+        estimatedUnbilledCents > 0 || projectedInstallmentsCents > 0;
       return {
         cardId: card.id,
         cardName: card.name,
         yearMonth,
         totalCents: bankTotal,
-        paidCents: Math.max(0, bankTotal - bankOpen),
-        openCents: bankOpen,
+        paidCents: Math.max(0, bankTotal - effectiveOpen),
+        openCents: effectiveOpen,
         transactionCount,
+        projectedInstallmentsCents,
+        projectedInstallmentsCount,
+        estimatedUnbilledCents,
+        historicalAverageCents,
+        isEstimated,
+        estimateLabel:
+          effectiveOpen > 0
+            ? estimatedUnbilledCents > 0
+              ? 'Fatura em aberto (parcial do banco)'
+              : projectedInstallmentsCount > 0
+                ? 'Parcial com parcelas previstas'
+                : 'Fatura em aberto'
+            : null,
+        status:
+          effectiveOpen > 0
+            ? 'partial_open'
+            : paidCents > 0
+              ? 'paid'
+              : 'empty',
       };
     }
+
+    // Próximo ciclo em aberto: quando o mês atual já foi quitado (ex.: Dezembro pago),
+    // mas o banco ainda não fechou/enviou a fatura de Janeiro enquanto já mostra limite comprometido!
+    if (syncedLimit.usedLimitCents > 0) {
+      const refTodayIso =
+        options?.todayIso ?? syncedLimit.syncedAt.slice(0, 10);
+      const refTodayYm = refTodayIso.slice(0, 7);
+      const refTodayDay = Number.parseInt(refTodayIso.slice(8, 10), 10) || 1;
+
+      const todayTxs = transactions.filter(
+        (tx) =>
+          tx.type === 'card_expense' &&
+          tx.cardId === card.id &&
+          getYearMonthFromIsoDate(getEffectiveTransactionDate(tx)) === refTodayYm,
+      );
+      const todayOpenPosted = todayTxs
+        .filter((t) => !t.isPaid)
+        .reduce((sum, t) => addCents(sum, t.amountCents), 0);
+
+      const isTodayCyclePaid =
+        syncedLimit.billsByMonth?.[refTodayYm]?.isPaid === true ||
+        (todayTxs.length > 0 && todayOpenPosted === 0) ||
+        Boolean(currentDueYm && currentDueYm > refTodayYm) ||
+        (refTodayDay >= card.dueDay &&
+          todayOpenPosted === 0 &&
+          !syncedLimit.billsByMonth?.[refTodayYm]);
+
+      const [refYStr, refMStr] = refTodayYm.split('-');
+      const nextMonthObj = addMonthsToYearMonth(
+        Number.parseInt(refYStr ?? '2026', 10),
+        Number.parseInt(refMStr ?? '1', 10),
+        1,
+      );
+      const nextOpenBillYm =
+        currentDueYm && currentDueYm > refTodayYm
+          ? currentDueYm
+          : isTodayCyclePaid
+            ? formatYearMonth(nextMonthObj.year, nextMonthObj.month)
+            : refTodayYm;
+
+      if (yearMonth === nextOpenBillYm) {
+        // Desconta parcelas/compras que já pertencem a meses POSTERIORES ao próximo ciclo (Fev, Mar...)
+        let laterMonthsCommittedCents = 0;
+        for (const tx of transactions) {
+          if (tx.type !== 'card_expense' || tx.cardId !== card.id || tx.isPaid) {
+            continue;
+          }
+          const txYm = getYearMonthFromIsoDate(getEffectiveTransactionDate(tx));
+          if (txYm > nextOpenBillYm) {
+            laterMonthsCommittedCents = addCents(
+              laterMonthsCommittedCents,
+              tx.amountCents,
+            );
+          }
+        }
+        const [nextYStr, nextMStr] = nextOpenBillYm.split('-');
+        const nextY = Number.parseInt(nextYStr ?? '2026', 10);
+        const nextM = Number.parseInt(nextMStr ?? '1', 10);
+        for (let offset = 1; offset <= 12; offset += 1) {
+          const fut = addMonthsToYearMonth(nextY, nextM, offset);
+          const futYm = formatYearMonth(fut.year, fut.month);
+          const futProj = projectFutureCardInstallments(card, transactions, futYm);
+          for (const p of futProj) {
+            laterMonthsCommittedCents = addCents(
+              laterMonthsCommittedCents,
+              p.amountCents,
+            );
+          }
+        }
+
+        const totalBankDebtCents = Math.max(
+          syncedLimit.usedLimitCents,
+          syncedLimit.currentBillCents ?? 0,
+        );
+        const impliedNextCycleOpen = Math.max(
+          0,
+          totalBankDebtCents - laterMonthsCommittedCents,
+        );
+        const knownOpenCents = addCents(
+          postedOpenCents,
+          projectedInstallmentsCents,
+        );
+        const effectiveOpen = Math.max(knownOpenCents, impliedNextCycleOpen);
+        const estimatedUnbilledCents = Math.max(
+          0,
+          effectiveOpen - knownOpenCents,
+        );
+        const effectiveTotal = addCents(paidCents, effectiveOpen);
+        const isEstimated =
+          estimatedUnbilledCents > 0 || projectedInstallmentsCents > 0;
+
+        return {
+          cardId: card.id,
+          cardName: card.name,
+          yearMonth,
+          totalCents: effectiveTotal,
+          paidCents,
+          openCents: effectiveOpen,
+          transactionCount,
+          projectedInstallmentsCents,
+          projectedInstallmentsCount,
+          estimatedUnbilledCents,
+          historicalAverageCents,
+          isEstimated,
+          estimateLabel:
+            estimatedUnbilledCents > 0
+              ? 'Em aberto · estimada pelo limite usado'
+              : projectedInstallmentsCount > 0
+                ? `Parcial · ${projectedInstallmentsCount} parcela(s) prevista(s)`
+                : effectiveOpen > 0
+                  ? 'Em aberto (parcial)'
+                  : null,
+          status:
+            effectiveOpen > 0
+              ? 'partial_open'
+              : paidCents > 0
+                ? 'paid'
+                : 'empty',
+        };
+      }
+    }
   }
+
+  const combinedOpenCents = addCents(postedOpenCents, projectedInstallmentsCents);
+  const combinedTotalCents = addCents(paidCents, combinedOpenCents);
+  const isEstimated = projectedInstallmentsCents > 0;
 
   return {
     cardId: card.id,
     cardName: card.name,
     yearMonth,
-    totalCents,
+    totalCents: combinedTotalCents,
     paidCents,
-    openCents: totalCents - paidCents,
+    openCents: combinedOpenCents,
     transactionCount,
+    projectedInstallmentsCents,
+    projectedInstallmentsCount,
+    estimatedUnbilledCents: 0,
+    historicalAverageCents,
+    isEstimated,
+    estimateLabel:
+      projectedInstallmentsCount > 0
+        ? `${projectedInstallmentsCount} parcela(s) prevista(s)`
+        : combinedOpenCents > 0
+          ? 'Em aberto (parcial)'
+          : null,
+    status:
+      combinedOpenCents > 0
+        ? postedOpenCents > 0
+          ? 'partial_open'
+          : 'projected'
+        : paidCents > 0
+          ? 'paid'
+          : 'empty',
   };
 }
 
@@ -418,6 +914,7 @@ export function computeMonthlyFinanceSummary(
       input.transactions,
       input.yearMonth,
       input.bankCardLimits?.[card.id] ?? null,
+      { todayIso: input.today },
     ),
   );
   const currentInvoiceTotalCents = cardInvoices.reduce(

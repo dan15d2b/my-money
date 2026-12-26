@@ -164,6 +164,7 @@ function AppShell() {
             onOpenAccounts={handleOpenAccounts}
             onOpenFixedBills={handleOpenFixedBills}
             onOpenExtractFilter={handleOpenExtractWithFilter}
+            onOpenOpenFinance={() => setIsOpenFinanceOpen(true)}
           />
         );
       case 'extrato':
@@ -203,6 +204,7 @@ function AppShell() {
             onOpenAccounts={handleOpenAccounts}
             onOpenFixedBills={handleOpenFixedBills}
             onOpenExtractFilter={handleOpenExtractWithFilter}
+            onOpenOpenFinance={() => setIsOpenFinanceOpen(true)}
           />
         );
     }

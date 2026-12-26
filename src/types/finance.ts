@@ -100,6 +100,13 @@ export interface AccountBalanceSnapshot {
   estimatedDailyInterestCents: number;
 }
 
+export type CardInvoiceStatus =
+  | 'paid'
+  | 'closed_open'
+  | 'partial_open'
+  | 'projected'
+  | 'empty';
+
 export interface CardInvoiceSummary {
   cardId: string;
   cardName: string;
@@ -108,6 +115,18 @@ export interface CardInvoiceSummary {
   paidCents: number;
   openCents: number;
   transactionCount: number;
+  /** Parcelas futuras projetadas automaticamente a partir de compras parceladas do cartão. */
+  projectedInstallmentsCents?: number;
+  projectedInstallmentsCount?: number;
+  /** Parcela estimada a partir do limite comprometido no banco ainda sem itens lançados neste mês. */
+  estimatedUnbilledCents?: number;
+  /** Média mensal histórica das faturas anteriores deste cartão (para referência de planejamento). */
+  historicalAverageCents?: number;
+  /** Indica que o total inclui valor parcial / estimado / projetado (fatura ainda não fechada). */
+  isEstimated?: boolean;
+  /** Explicação curta e legível do motivo da estimativa. */
+  estimateLabel?: string | null;
+  status?: CardInvoiceStatus;
 }
 
 export interface DailyProjectionPoint {

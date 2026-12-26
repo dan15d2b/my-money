@@ -7,6 +7,8 @@ import {
   computeMonthlyFinanceSummary,
   computeRealFreeBalanceCents,
   generateInstallmentPlan,
+  parseInstallmentFromDescription,
+  projectFutureCardInstallments,
 } from '../financeEngine';
 
 const sampleAccountPositive: Account = {
@@ -289,5 +291,155 @@ describe('financeEngine.ts — Motor Financeiro', () => {
     expect(summary.dailyProjection[10].isProjected).toBe(true); // 11/05 = futuro
     // Saldo previsto no fim do mês = 550000 - 35000 (fixas pendentes) - 30000 (fatura 12/05) = 485000
     expect(summary.projectedEndOfMonthBalanceCents).toBe(485000);
+  });
+
+  it('extrai parcelas pela descrição do banco sem confundir com datas', () => {
+    expect(parseInstallmentFromDescription('MERCADO LIVRE PARC 02/06', '2026-12-05')).toEqual({
+      current: 2,
+      total: 6,
+    });
+    expect(parseInstallmentFromDescription('MAGALU (04/12)', '2026-12-10')).toEqual({
+      current: 4,
+      total: 12,
+    });
+    expect(parseInstallmentFromDescription('CASAS BAHIA PARCELA 1 DE 10', '2026-12-01')).toEqual({
+      current: 1,
+      total: 10,
+    });
+    // Datas e números inválidos devem ser ignorados
+    expect(parseInstallmentFromDescription('COMPRA 26/12/2026', '2026-12-26')).toBeNull();
+    expect(parseInstallmentFromDescription('UBER 05/12', '2026-12-05')).toBeNull();
+    expect(parseInstallmentFromDescription('LOJA 24/7', '2026-12-10')).toBeNull();
+    expect(parseInstallmentFromDescription('PAGAMENTO DIA 04/12', '2026-12-04')).toBeNull();
+  });
+
+  it('projeta parcelas futuras do cartão para Jan/Fev/Mar e evita duplicar quando o banco já lançou', () => {
+    const pluggyCard: CreditCard = {
+      ...sampleCard,
+      id: 'card_sicoob',
+      name: 'SICOOB VISA GOLD PLUS',
+      closingDay: 25,
+      dueDay: 3,
+      externalProvider: 'pluggy',
+      externalId: 'ext_sicoob_card',
+    };
+
+    const txs: Transaction[] = [
+      makeTx({
+        id: 'tx_parc_dec',
+        type: 'card_expense',
+        amountCents: 15000, // R$ 150,00
+        description: 'LOJA MOVEIS PARC 02/05',
+        date: '2026-11-10',
+        dueDate: '2026-12-03',
+        isPaid: true,
+        accountId: null,
+        cardId: 'card_sicoob',
+        installmentCurrent: 2,
+        installmentTotal: 5,
+        externalProvider: 'pluggy',
+      }),
+      // Banco já lançou a parcela 3/5 em Janeiro -> não pode duplicar em Janeiro, mas deve projetar 4/5 em Fevereiro e 5/5 em Março!
+      makeTx({
+        id: 'tx_parc_jan_real',
+        type: 'card_expense',
+        amountCents: 15000,
+        description: 'LOJA MOVEIS PARC 03/05',
+        date: '2026-12-10',
+        dueDate: '2027-01-03',
+        isPaid: false,
+        accountId: null,
+        cardId: 'card_sicoob',
+        installmentCurrent: 3,
+        installmentTotal: 5,
+        externalProvider: 'pluggy',
+      }),
+    ];
+
+    expect(projectFutureCardInstallments(pluggyCard, txs, '2027-01')).toHaveLength(0);
+
+    const febProj = projectFutureCardInstallments(pluggyCard, txs, '2027-02');
+    expect(febProj).toHaveLength(1);
+    expect(febProj[0].installmentCurrent).toBe(4);
+    expect(febProj[0].installmentTotal).toBe(5);
+    expect(febProj[0].amountCents).toBe(15000);
+    expect(febProj[0].dueDate).toBe('2027-02-03');
+
+    const marProj = projectFutureCardInstallments(pluggyCard, txs, '2027-03');
+    expect(marProj).toHaveLength(1);
+    expect(marProj[0].installmentCurrent).toBe(5);
+
+    // Após a 5ª parcela (Abril), não projeta mais nada
+    expect(projectFutureCardInstallments(pluggyCard, txs, '2027-04')).toHaveLength(0);
+  });
+
+  it('estima fatura em aberto do próximo mês (Jan) pelo limite usado quando Dez já foi paga, descontando itens de Fev', () => {
+    const pluggyCard: CreditCard = {
+      ...sampleCard,
+      id: 'card_bmg',
+      name: 'BMG MULTI DIG.',
+      closingDay: 28,
+      dueDay: 10,
+      externalProvider: 'pluggy',
+      externalId: 'ext_bmg_card',
+    };
+
+    const syncedLimit = {
+      cardId: 'card_bmg',
+      creditLimitCents: 200000,
+      usedLimitCents: 179680, // R$ 1.796,80 comprometido no banco
+      availableLimitCents: 20320,
+      billsByMonth: {
+        '2026-12': {
+          dueDate: '2026-12-10',
+          totalAmountCents: 147845,
+          paidAmountCents: 147845,
+          openCents: 0,
+          isPaid: true,
+        },
+      },
+      syncedAt: '2026-12-26T10:00:00.000Z',
+    };
+
+    const txs: Transaction[] = [
+      // Já existem R$ 566,72 lançados em Fevereiro/2027
+      makeTx({
+        id: 'tx_feb_1',
+        type: 'card_expense',
+        amountCents: 56672,
+        description: 'ULTRABOX',
+        date: '2026-12-26',
+        dueDate: '2027-02-03',
+        isPaid: false,
+        accountId: null,
+        cardId: 'card_bmg',
+        externalProvider: 'pluggy',
+      }),
+    ];
+
+    // Dezembro continua paga (R$ 0 em aberto)
+    const dec = computeCardInvoiceForMonth(pluggyCard, txs, '2026-12', syncedLimit, {
+      todayIso: '2026-12-26',
+    });
+    expect(dec.openCents).toBe(0);
+    expect(dec.status).toBe('paid');
+
+    // Janeiro/2027 estima o restante do limite usado (179680 - 56672 = 123008) sem duplicar Fevereiro!
+    const jan = computeCardInvoiceForMonth(pluggyCard, txs, '2027-01', syncedLimit, {
+      todayIso: '2026-12-26',
+    });
+    expect(jan.openCents).toBe(123008);
+    expect(jan.totalCents).toBe(123008);
+    expect(jan.estimatedUnbilledCents).toBe(123008);
+    expect(jan.isEstimated).toBe(true);
+    expect(jan.status).toBe('partial_open');
+    expect(jan.historicalAverageCents).toBe(147845);
+
+    // Fevereiro/2027 mostra seus R$ 566,72 reais + média histórica para referência
+    const feb = computeCardInvoiceForMonth(pluggyCard, txs, '2027-02', syncedLimit, {
+      todayIso: '2026-12-26',
+    });
+    expect(feb.openCents).toBe(56672);
+    expect(feb.historicalAverageCents).toBe(147845);
   });
 });

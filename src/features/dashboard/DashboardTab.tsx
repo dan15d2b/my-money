@@ -43,7 +43,12 @@ import {
 } from '../../core/financeEngine';
 import { computeMonthlyInsights } from '../../core/insights';
 import type { SyncedBankCardLimit } from '../../core/invoicePayment';
-import { readBankCardLimitsMap } from '../../core/openFinanceSync';
+import {
+  readBankCardLimitsMap,
+  readOpenFinanceConnections,
+  syncPluggyItemIntoDatabase,
+  type OpenFinanceConnectionRecord,
+} from '../../core/openFinanceSync';
 import {
   isDuplicateOfRecurringRule,
   listRecurringRules,
@@ -83,6 +88,7 @@ interface DashboardTabProps {
   onOpenAccounts: () => void;
   onOpenFixedBills?: () => void;
   onOpenExtractFilter?: (preset: ExtractPresetFilter) => void;
+  onOpenOpenFinance?: () => void;
 }
 
 const KEY_WIDGET_PREFS = 'dashboard_widgets_v1';
@@ -127,6 +133,7 @@ export function DashboardTab({
   onOpenAccounts,
   onOpenFixedBills,
   onOpenExtractFilter,
+  onOpenOpenFinance,
 }: DashboardTabProps) {
   const { db, isReady, revision, notifyDataChanged } = useDatabase();
   const { isHidden, togglePrivacy } = usePrivacy();
@@ -150,6 +157,14 @@ export function DashboardTab({
   const [bankCardLimits, setBankCardLimits] = useState<
     Record<string, SyncedBankCardLimit>
   >({});
+  const [bankConnections, setBankConnections] = useState<
+    OpenFinanceConnectionRecord[]
+  >([]);
+  const [isSyncingBanks, setIsSyncingBanks] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
   const [recurringRules, setRecurringRules] = useState<RecurringRule[]>([]);
   const [recurringManualStatuses, setRecurringManualStatuses] = useState<
     Record<string, boolean>
@@ -173,6 +188,7 @@ export function DashboardTab({
       getSetting(db, KEY_WIDGET_PREFS),
       readMerchantRules(db),
       readBankCardLimitsMap(db),
+      readOpenFinanceConnections(db),
       listRecurringRules(db),
       readRecurringManualStatuses(db),
     ]).then(
@@ -184,6 +200,7 @@ export function DashboardTab({
         rawPrefs,
         rules,
         cardLimits,
+        conns,
         recRules,
         recStatuses,
       ]) => {
@@ -195,6 +212,7 @@ export function DashboardTab({
         setWidgetPrefs(parseWidgetPrefs(rawPrefs));
         setMerchantRules(rules);
         setBankCardLimits(cardLimits);
+        setBankConnections(conns);
         setRecurringRules(recRules);
         setRecurringManualStatuses(recStatuses);
         setHasLoadedOnce(true);
@@ -361,6 +379,59 @@ export function DashboardTab({
     }
   };
 
+  const handleSyncAllBanks = async () => {
+    if (bankConnections.length === 0) {
+      onOpenOpenFinance?.();
+      return;
+    }
+    if (isSyncingBanks) return;
+    setIsSyncingBanks(true);
+    setSyncFeedback(null);
+    let okCount = 0;
+    let newItemsCount = 0;
+    let repairedCount = 0;
+    let failedCount = 0;
+    try {
+      for (const conn of bankConnections) {
+        try {
+          const result = await syncPluggyItemIntoDatabase(db, conn.itemId, {
+            institutionHint: conn.institutionName,
+            forceRefresh: true,
+          });
+          okCount += 1;
+          newItemsCount += result.mapped.newTransactions.length;
+          repairedCount += result.mapped.repairedTransactions.length;
+        } catch {
+          failedCount += 1;
+        }
+      }
+      notifyDataChanged();
+      const details: string[] = [];
+      if (newItemsCount > 0) details.push(`${newItemsCount} novo(s)`);
+      if (repairedCount > 0) details.push(`${repairedCount} ajustado(s)`);
+      const detailSuffix = details.length > 0 ? ` (${details.join(', ')})` : '';
+      const feedback =
+        okCount > 0
+          ? {
+              kind: 'ok' as const,
+              text:
+                failedCount > 0
+                  ? `${okCount} banco(s) atualizado(s)${detailSuffix} · ${failedCount} pendente(s).`
+                  : `Contas e faturas atualizadas!${detailSuffix}`,
+            }
+          : {
+              kind: 'err' as const,
+              text: 'Não foi possível atualizar agora. Tente novamente em instantes.',
+            };
+      setSyncFeedback(feedback);
+      window.setTimeout(() => {
+        setSyncFeedback((curr) => (curr?.text === feedback.text ? null : curr));
+      }, 4200);
+    } finally {
+      setIsSyncingBanks(false);
+    }
+  };
+
   const hasAnyData = accounts.length > 0 || transactions.length > 0;
 
   return (
@@ -468,6 +539,40 @@ export function DashboardTab({
 
                 <button
                   type="button"
+                  disabled={isSyncingBanks}
+                  onClick={() => void handleSyncAllBanks()}
+                  aria-label={
+                    bankConnections.length > 0
+                      ? 'Atualizar contas e faturas do Open Finance'
+                      : 'Conectar contas no Open Finance'
+                  }
+                  title={
+                    bankConnections.length > 0
+                      ? `Sincronizar ${bankConnections.length} banco(s) conectado(s)`
+                      : 'Conectar banco via Open Finance'
+                  }
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-bold transition-transform active:scale-95 disabled:opacity-60"
+                  style={{
+                    backgroundColor: 'var(--color-bg-app)',
+                    borderColor: 'var(--color-brand)',
+                    color: 'var(--color-brand)',
+                  }}
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 shrink-0 ${isSyncingBanks ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {isSyncingBanks
+                      ? 'Atualizando...'
+                      : bankConnections.length > 0
+                        ? 'Atualizar'
+                        : 'Conectar'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setIsCustomizerOpen(true)}
                   aria-label="Personalizar tela inicial"
                   className="flex h-8 w-8 items-center justify-center rounded-full text-muted transition-colors active:scale-95"
@@ -477,6 +582,25 @@ export function DashboardTab({
                 </button>
               </div>
             </div>
+
+            {syncFeedback && (
+              <p
+                className="mt-2.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold"
+                style={
+                  syncFeedback.kind === 'ok'
+                    ? {
+                        backgroundColor: 'var(--color-positive-soft)',
+                        color: 'var(--color-positive)',
+                      }
+                    : {
+                        backgroundColor: 'var(--color-negative-soft)',
+                        color: 'var(--color-negative)',
+                      }
+                }
+              >
+                {syncFeedback.text}
+              </p>
+            )}
 
             {/* Valor principal com olho ao lado (Sicoob + Wise) */}
             <div className="mt-2 flex items-center gap-2.5">
@@ -588,8 +712,15 @@ export function DashboardTab({
                   }}
                 />
               </button>
-              <div className="text-right">
-                <p className="text-[11px] text-muted">Fatura aberta</p>
+              <button
+                type="button"
+                onClick={() => onNavigate('cartoes')}
+                className="text-right transition-opacity hover:opacity-80"
+                title="Abrir faturas dos cartões"
+              >
+                <p className="text-[11px] text-muted underline decoration-dotted underline-offset-2">
+                  Fatura aberta
+                </p>
                 <CountUp
                   cents={-summary.currentInvoiceTotalCents}
                   isBlurred={isHidden}
@@ -601,7 +732,7 @@ export function DashboardTab({
                         : 'var(--color-text-secondary)',
                   }}
                 />
-              </div>
+              </button>
             </div>
 
             {/* Linha do Tempo compacta */}

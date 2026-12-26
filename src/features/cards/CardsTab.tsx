@@ -16,9 +16,11 @@ import { formatCents } from '../../core/currency';
 import {
   addMonthsToYearMonth,
   computeCardInvoiceForMonth,
+  formatIsoDate,
   formatYearMonth,
   getEffectiveTransactionDate,
   getYearMonthFromIsoDate,
+  projectFutureCardInstallments,
 } from '../../core/financeEngine';
 import {
   computeCardLimitSnapshot,
@@ -89,6 +91,7 @@ export function CardsTab({
   const now = useMemo(() => new Date(), []);
   const currentYear = now.getFullYear();
   const currentMonth = now.getMonth() + 1;
+  const todayIso = formatIsoDate(currentYear, currentMonth, now.getDate());
 
   const [subSection, setSubSection] = useState<SubSection>(initialSection);
 
@@ -194,13 +197,15 @@ export function CardsTab({
             transactions,
             yearMonth,
             selectedSyncedLimit,
+            { todayIso },
           )
         : null,
-    [selectedCard, transactions, yearMonth, selectedSyncedLimit],
+    [selectedCard, transactions, yearMonth, selectedSyncedLimit, todayIso],
   );
 
   const isOfficialBankInvoice = Boolean(
     selectedCard?.externalProvider === 'pluggy' &&
+      !invoiceSummary?.isEstimated &&
       (selectedSyncedLimit?.billsByMonth?.[yearMonth] ||
         (selectedSyncedLimit?.currentBillDueDate &&
           getYearMonthFromIsoDate(selectedSyncedLimit.currentBillDueDate) ===
@@ -220,6 +225,20 @@ export function CardsTab({
       .sort((a, b) => a.date.localeCompare(b.date));
   }, [selectedCard, transactions, yearMonth]);
 
+  const realPostedOpenCents = useMemo(
+    () =>
+      invoiceItems
+        .filter((tx) => !tx.isPaid)
+        .reduce((sum, tx) => sum + tx.amountCents, 0),
+    [invoiceItems],
+  );
+
+  const projectedInstallments = useMemo(() => {
+    if (!selectedCard) return [];
+    if (invoiceSummary?.status === 'paid') return [];
+    return projectFutureCardInstallments(selectedCard, transactions, yearMonth);
+  }, [invoiceSummary?.status, selectedCard, transactions, yearMonth]);
+
   const upcomingInvoices = useMemo(() => {
     if (!selectedCard) return [];
     return [1, 2, 3].map((offset) => {
@@ -230,6 +249,7 @@ export function CardsTab({
         transactions,
         ymStr,
         selectedSyncedLimit,
+        { todayIso },
       );
       return {
         year: ym.year,
@@ -238,9 +258,19 @@ export function CardsTab({
         label: `${MONTH_SHORT[ym.month - 1]}/${String(ym.year).slice(-2)}`,
         totalCents: inv.totalCents,
         openCents: inv.openCents,
+        isEstimated: Boolean(inv.isEstimated),
+        projectedCount: inv.projectedInstallmentsCount ?? 0,
+        historicalAverageCents: inv.historicalAverageCents ?? 0,
       };
     });
-  }, [selectedCard, transactions, currentYear, currentMonth, selectedSyncedLimit]);
+  }, [
+    selectedCard,
+    transactions,
+    currentYear,
+    currentMonth,
+    selectedSyncedLimit,
+    todayIso,
+  ]);
 
   const handleSyncBankCards = async () => {
     if (bankConnections.length === 0) {
@@ -575,6 +605,22 @@ export function CardsTab({
                           >
                             {formatCents(inv.totalCents)}
                           </span>
+                          {inv.totalCents > 0 ? (
+                            <span
+                              className="mt-0.5 text-[9px] font-semibold"
+                              style={{ color: 'var(--color-projection)' }}
+                            >
+                              {inv.isEstimated
+                                ? inv.projectedCount > 0
+                                  ? `${inv.projectedCount} parc. prev.`
+                                  : 'Parcial'
+                                : 'Em aberto'}
+                            </span>
+                          ) : inv.historicalAverageCents > 0 ? (
+                            <span className="mt-0.5 truncate text-[9px] text-muted">
+                              ~{isHidden ? '•••' : formatCents(inv.historicalAverageCents)}
+                            </span>
+                          ) : null}
                         </button>
                       );
                     })}
@@ -608,14 +654,21 @@ export function CardsTab({
                   Fatura do mês · Vence dia{' '}
                   {String(selectedCard.dueDay).padStart(2, '0')}
                 </p>
-                {isOfficialBankInvoice && (
+                {isOfficialBankInvoice ? (
                   <p
                     className="mt-0.5 text-[10px] font-semibold"
                     style={{ color: 'var(--color-brand)' }}
                   >
                     Valor oficial sincronizado com o banco
                   </p>
-                )}
+                ) : invoiceSummary.estimateLabel ? (
+                  <p
+                    className="mt-0.5 text-[10px] font-semibold"
+                    style={{ color: 'var(--color-projection)' }}
+                  >
+                    {invoiceSummary.estimateLabel}
+                  </p>
+                ) : null}
                 <p
                   className={`tabular-money mt-1 text-2xl font-bold transition-[filter] duration-200 ${
                     isHidden ? 'select-none blur-md' : ''
@@ -631,16 +684,34 @@ export function CardsTab({
                 >
                   {formatCents(invoiceSummary.totalCents)}
                 </p>
+                {(invoiceSummary.historicalAverageCents ?? 0) > 0 &&
+                  invoiceSummary.status !== 'paid' && (
+                    <p className="mt-0.5 text-[11px] text-muted">
+                      Média das faturas anteriores:{' '}
+                      <strong
+                        className={`tabular-money text-ink ${
+                          isHidden ? 'select-none blur-sm' : ''
+                        }`}
+                      >
+                        ~{formatCents(invoiceSummary.historicalAverageCents ?? 0)}
+                      </strong>
+                    </p>
+                  )}
               </div>
 
               <span
-                className="rounded-full px-2.5 py-1 text-xs font-bold"
+                className="shrink-0 rounded-full px-2.5 py-1 text-xs font-bold"
                 style={
                   invoiceSummary.openCents > 0
-                    ? {
-                        backgroundColor: 'var(--color-warning-soft)',
-                        color: 'var(--color-warning)',
-                      }
+                    ? invoiceSummary.isEstimated
+                      ? {
+                          backgroundColor: 'var(--color-projection-soft)',
+                          color: 'var(--color-projection)',
+                        }
+                      : {
+                          backgroundColor: 'var(--color-warning-soft)',
+                          color: 'var(--color-warning)',
+                        }
                     : invoiceSummary.paidCents > 0
                       ? {
                           backgroundColor: 'var(--color-positive-soft)',
@@ -653,14 +724,16 @@ export function CardsTab({
                 }
               >
                 {invoiceSummary.openCents > 0
-                  ? 'Aberta'
+                  ? invoiceSummary.isEstimated
+                    ? 'Parcial'
+                    : 'Aberta'
                   : invoiceSummary.paidCents > 0
                     ? 'Paga'
                     : 'Zerada'}
               </span>
             </div>
 
-            {invoiceSummary.openCents > 0 && (
+            {realPostedOpenCents > 0 ? (
               <button
                 type="button"
                 onClick={() => setIsPayModalOpen(true)}
@@ -672,10 +745,23 @@ export function CardsTab({
               >
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                 <span>
-                  Pagar Fatura ({isHidden ? '•••••' : formatCents(invoiceSummary.openCents)})
+                  Pagar Fatura (
+                  {isHidden ? '•••••' : formatCents(realPostedOpenCents)})
                 </span>
               </button>
-            )}
+            ) : invoiceSummary.openCents > 0 ? (
+              <p
+                className="mt-3 rounded-xl px-3 py-2 text-[11px] font-medium"
+                style={{
+                  backgroundColor: 'var(--color-projection-soft)',
+                  color: 'var(--color-projection)',
+                }}
+              >
+                Fatura em aberto (estimativa parcial). Assim que o banco fechar e
+                liberar os lançamentos no Open Finance, o valor final atualiza
+                automaticamente.
+              </p>
+            ) : null}
 
             {/* Itens da Fatura */}
             <div
@@ -684,7 +770,8 @@ export function CardsTab({
             >
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-semibold text-muted">
-                  Lançamentos da fatura ({invoiceItems.length})
+                  Lançamentos da fatura (
+                  {invoiceItems.length + projectedInstallments.length})
                 </p>
                 <span className="text-[10px] text-muted">
                   Toque na tag p/ categorizar
@@ -703,9 +790,11 @@ export function CardsTab({
                 </p>
               )}
 
-              {invoiceItems.length === 0 ? (
+              {invoiceItems.length === 0 &&
+              projectedInstallments.length === 0 &&
+              (invoiceSummary.estimatedUnbilledCents ?? 0) === 0 ? (
                 <p className="mt-2 text-xs text-muted">
-                  Nenhuma compra lançada nesta fatura.
+                  Nenhuma compra lançada nesta fatura ainda.
                 </p>
               ) : (
                 <ul className="mt-2.5 flex flex-col gap-2">
@@ -717,6 +806,10 @@ export function CardsTab({
                       item,
                       merchantRules,
                     );
+                    const hasInst =
+                      item.installmentCurrent &&
+                      item.installmentTotal &&
+                      item.installmentTotal > 1;
                     return (
                       <li
                         key={item.id}
@@ -731,6 +824,17 @@ export function CardsTab({
                             <span>
                               {item.date.split('-').reverse().slice(0, 2).join('/')}
                             </span>
+                            {hasInst && (
+                              <span
+                                className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                                style={{
+                                  backgroundColor: 'var(--color-projection-soft)',
+                                  color: 'var(--color-projection)',
+                                }}
+                              >
+                                {item.installmentCurrent}/{item.installmentTotal}
+                              </span>
+                            )}
                             <button
                               type="button"
                               onClick={() => setCategorizingTx(item)}
@@ -779,6 +883,78 @@ export function CardsTab({
                       </li>
                     );
                   })}
+
+                  {projectedInstallments.map((proj) => {
+                    const catObj = proj.categoryId
+                      ? (categoryMap.get(proj.categoryId) ?? null)
+                      : null;
+                    return (
+                      <li
+                        key={proj.id}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-dashed px-3 py-2.5"
+                        style={{
+                          backgroundColor: 'var(--color-bg-app)',
+                          borderColor: 'var(--color-projection)',
+                        }}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-semibold text-ink">
+                            {proj.description}
+                          </p>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-muted">
+                            <span
+                              className="rounded-full px-2 py-0.5 font-semibold"
+                              style={{
+                                backgroundColor: 'var(--color-projection-soft)',
+                                color: 'var(--color-projection)',
+                              }}
+                            >
+                              Parcela {proj.installmentCurrent}/
+                              {proj.installmentTotal} · Prevista
+                            </span>
+                            {catObj && <span>· {catObj.name}</span>}
+                          </div>
+                        </div>
+
+                        <span
+                          className={`tabular-money shrink-0 text-xs font-bold ${
+                            isHidden ? 'select-none blur-sm' : ''
+                          }`}
+                          style={{ color: 'var(--color-projection)' }}
+                        >
+                          {formatCents(proj.amountCents)}
+                        </span>
+                      </li>
+                    );
+                  })}
+
+                  {(invoiceSummary.estimatedUnbilledCents ?? 0) > 0 && (
+                    <li
+                      className="flex items-center justify-between gap-2 rounded-xl border border-dashed px-3 py-2.5"
+                      style={{
+                        backgroundColor: 'var(--color-bg-app)',
+                        borderColor: 'var(--color-border-strong)',
+                      }}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-semibold text-ink">
+                          Gastos em aberto no limite do cartão
+                        </p>
+                        <p className="mt-0.5 text-[10px] text-muted">
+                          Diferença do limite comprometido no banco aguardando o
+                          detalhamento do Open Finance
+                        </p>
+                      </div>
+                      <span
+                        className={`tabular-money shrink-0 text-xs font-bold ${
+                          isHidden ? 'select-none blur-sm' : ''
+                        }`}
+                        style={{ color: 'var(--color-projection)' }}
+                      >
+                        {formatCents(invoiceSummary.estimatedUnbilledCents ?? 0)}
+                      </span>
+                    </li>
+                  )}
                 </ul>
               )}
             </div>

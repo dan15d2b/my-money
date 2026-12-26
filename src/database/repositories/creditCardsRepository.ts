@@ -30,11 +30,21 @@ export async function upsertCreditCard(
   assertIntegerCents(card.creditLimitCents, 'creditLimitCents');
 
   await db.run(
-    `INSERT OR REPLACE INTO credit_cards (
+    `INSERT INTO credit_cards (
       id, name, credit_limit_cents, closing_day, due_day,
       default_account_id, color, external_provider, external_id,
       last_synced_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      credit_limit_cents = excluded.credit_limit_cents,
+      closing_day = excluded.closing_day,
+      due_day = excluded.due_day,
+      default_account_id = excluded.default_account_id,
+      color = excluded.color,
+      external_provider = excluded.external_provider,
+      external_id = excluded.external_id,
+      last_synced_at = excluded.last_synced_at`,
     [
       card.id,
       card.name,

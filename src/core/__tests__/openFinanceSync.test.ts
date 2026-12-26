@@ -764,4 +764,74 @@ describe('openFinanceSync.ts — Sincronização Pluggy + Auto-Categorização +
     expect(poupOut?.type).toBe('transfer');
     expect(devPix?.type).toBe('transfer');
   });
+
+  it('recupera accountId/cardId perdidos e extrai parcelas da descrição quando o banco omite creditCardMetadata', () => {
+    const existingOrphanTx: Transaction = {
+      id: 'tx_pluggy_ext_card_parc',
+      type: 'card_expense',
+      amountCents: 12000,
+      description: 'LOJA PARCELADA 02/06',
+      date: '2026-12-10',
+      dueDate: '2027-01-10',
+      isPaid: false,
+      isFixed: false,
+      isEssential: false,
+      accountId: null,
+      cardId: null, // simulando perda antiga por ON DELETE SET NULL
+      categoryId: null,
+      installmentGroupId: null,
+      installmentCurrent: null,
+      installmentTotal: null,
+      importHash: 'pluggy_ext_card_parc',
+      externalProvider: 'pluggy',
+      externalId: 'ext_card_parc',
+      lastSyncedAt: '2026-12-20T10:00:00.000Z',
+      createdAt: '2026-12-20T10:00:00.000Z',
+    };
+
+    const res = mapPluggySyncToLocalEntities({
+      payload: {
+        mode: 'pluggy_live',
+        itemId: 'item_parc',
+        institutionName: 'Sicoob',
+        syncedAt: '2026-12-26T12:00:00.000Z',
+        accounts: [
+          {
+            id: 'ext_card_1',
+            name: 'Sicoob Gold',
+            type: 'CREDIT',
+            subtype: 'CREDIT_CARD',
+            balance: 120.0,
+            creditData: {
+              creditLimit: 2000.0,
+              availableCreditLimit: 1880.0,
+              balanceCloseDate: '2026-12-25',
+              balanceDueDate: '2027-01-10',
+            },
+          },
+        ],
+        transactions: [
+          {
+            id: 'ext_card_parc',
+            accountId: 'ext_card_1',
+            description: 'LOJA PARCELADA 02/06',
+            amount: 120.0,
+            type: 'DEBIT',
+            date: '2026-12-10',
+            status: 'POSTED',
+          },
+        ],
+      },
+      existingAccounts: [],
+      existingCards: [],
+      existingCategories: baseCategories,
+      existingTransactions: [existingOrphanTx],
+    });
+
+    expect(res.repairedTransactions).toHaveLength(1);
+    const repaired = res.repairedTransactions[0];
+    expect(repaired.cardId).toBe('card_pluggy_ext_card_1');
+    expect(repaired.installmentCurrent).toBe(2);
+    expect(repaired.installmentTotal).toBe(6);
+  });
 });
