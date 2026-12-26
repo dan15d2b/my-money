@@ -111,7 +111,7 @@ export function PlanningTab({
       aria-label="Contas Fixas, Calendário, Metas e Agente IA"
       className="mx-auto flex min-h-full w-full max-w-6xl flex-col justify-between"
     >
-      <div className="flex flex-col gap-3.5 px-4 pt-4 pb-24 lg:px-8">
+      <div className="flex flex-col gap-3.5 px-4 pt-4 pb-4 lg:px-8">
         {/* 4 Sub-abas claras com Contas Fixas em primeiro lugar */}
         <div
           role="tablist"

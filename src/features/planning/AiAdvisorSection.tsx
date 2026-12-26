@@ -171,6 +171,7 @@ export function AiAdvisorSection({
     if (expandNonce > 0) {
       setIsExpanded(true);
       window.setTimeout(() => {
+        inputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
         inputRef.current?.focus();
       }, 120);
     }
@@ -497,15 +498,11 @@ export function AiAdvisorSection({
   };
 
   return (
-    <div
-      className="sticky bottom-0 z-20 shrink-0 border-t px-4 pt-2.5 pb-3 backdrop-blur-md lg:px-8"
-      style={{
-        backgroundColor:
-          'color-mix(in srgb, var(--color-bg-surface) 96%, transparent)',
-        borderColor: 'var(--color-border-strong)',
-      }}
-    >
-      <div className="mx-auto w-full max-w-6xl">
+    <div className="px-4 pb-6 lg:px-8">
+      <div
+        className="card-surface mx-auto w-full max-w-6xl rounded-2xl border p-3.5"
+        style={{ borderColor: 'var(--color-border-strong)' }}
+      >
         {/* Faixa compacta de expansão: Agente Integral */}
         <div className="mb-2 flex items-center justify-between gap-2 px-1">
           <button
