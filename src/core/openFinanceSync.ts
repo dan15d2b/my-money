@@ -1235,6 +1235,36 @@ export async function readOpenFinanceConnections(
   }
 }
 
+/**
+ * Registra os itemIds conectados do usuário no backend para que webhooks do Pluggy
+ * sejam roteados 24h direto para `users/{uid}/sync/bankEvents` no Firestore.
+ */
+export async function registerPluggyItemsForWebhooks(
+  firebaseIdToken: string,
+  itemIds: readonly string[],
+): Promise<boolean> {
+  const cleanIds = Array.from(
+    new Set(itemIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (!firebaseIdToken.trim() || cleanIds.length === 0) return false;
+  const baseUrl = getBackendBaseUrl();
+  if (!baseUrl) return false;
+
+  try {
+    const res = await fetch(`${baseUrl}/api/pluggy/register-items`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${firebaseIdToken.trim()}`,
+      },
+      body: JSON.stringify({ itemIds: cleanIds }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function syncPluggyItemIntoDatabase(
   db: DatabaseAdapter,
   itemId: string,

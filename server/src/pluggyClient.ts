@@ -99,6 +99,7 @@ async function fetchPluggyApiKey(): Promise<string> {
 export async function createPluggyConnectToken(params?: {
   itemId?: string;
   clientUserId?: string;
+  webhookUrl?: string;
 }): Promise<{
   mode: 'pluggy_live' | 'pluggy_sandbox';
   connectToken: string;
@@ -107,6 +108,7 @@ export async function createPluggyConnectToken(params?: {
 }> {
   const itemId = params?.itemId?.trim() || undefined;
   const clientUserId = params?.clientUserId?.trim() || undefined;
+  const webhookUrl = params?.webhookUrl?.trim() || undefined;
 
   if (!isPluggyLiveConfigured()) {
     if (!isPluggySandboxEnabled()) {
@@ -127,12 +129,14 @@ export async function createPluggyConnectToken(params?: {
     itemId?: string;
     options: {
       clientUserId?: string;
+      webhookUrl?: string;
       avoidDuplicates: boolean;
     };
   } = {
     options: {
       avoidDuplicates: true,
       ...(clientUserId ? { clientUserId } : {}),
+      ...(webhookUrl ? { webhookUrl } : {}),
     },
   };
   if (itemId) {
@@ -264,7 +268,28 @@ interface RawPluggyItem {
   status?: string;
   executionStatus?: string;
   lastUpdatedAt?: string;
+  clientUserId?: string | null;
   connector?: { name?: string };
+}
+
+export async function fetchPluggyItemClientUserId(
+  itemId: string,
+): Promise<string | null> {
+  if (!isPluggyLiveConfigured() || !itemId.trim()) return null;
+  try {
+    const apiKey = await fetchPluggyApiKey();
+    const res = await fetch(
+      `${PLUGGY_API_BASE}/items/${encodeURIComponent(itemId.trim())}`,
+      { headers: { 'X-API-KEY': apiKey } },
+    );
+    if (!res.ok) return null;
+    const item = (await res.json()) as RawPluggyItem;
+    return typeof item.clientUserId === 'string' && item.clientUserId.trim()
+      ? item.clientUserId.trim()
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 interface RawPluggyTx {

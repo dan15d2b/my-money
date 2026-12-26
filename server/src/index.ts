@@ -8,11 +8,26 @@ import {
   type ChatTurn,
 } from './aiProxy.js';
 import {
+  ensureFirebaseAdminInitialized,
+  isFirebaseAdminConfigured,
+  linkPluggyItemsToUser,
+  verifyUserIdToken,
+} from './firebaseAdmin.js';
+import {
   createPluggyConnectToken,
   isPluggyLiveConfigured,
   isPluggySandboxEnabled,
   syncPluggyItem,
 } from './pluggyClient.js';
+import {
+  attachSseBankEventsStream,
+  getConfiguredWebhookPublicUrl,
+  isPluggyWebhookSecretConfigured,
+  isRelevantPluggyWebhookEvent,
+  parsePluggyWebhookPayload,
+  processPluggyWebhookEventAsync,
+  verifyPluggyWebhookSecret,
+} from './pluggyWebhooks.js';
 
 const app = express();
 const PORT = Number.parseInt(process.env.PORT || '3001', 10);
@@ -25,10 +40,15 @@ app.use(
 );
 app.use(express.json({ limit: '512kb' }));
 
-// Rate limiter leve em memória (30 req / minuto por IP)
+// Rate limiter leve em memória (30 req / minuto por IP para rotas do cliente; webhooks têm limite próprio)
 const rateBucket = new Map<string, { count: number; resetAt: number }>();
 
 function rateLimit(req: Request, res: Response, next: NextFunction): void {
+  if (req.path === '/pluggy/webhook' || req.path === '/pluggy/events/stream') {
+    next();
+    return;
+  }
+
   const ip = req.ip || 'local';
   const now = Date.now();
   const entry = rateBucket.get(ip);
@@ -65,6 +85,9 @@ app.get('/api/health', (_req: Request, res: Response) => {
     pluggy: {
       liveConfigured: isPluggyLiveConfigured(),
       sandboxEnabled: isPluggySandboxEnabled(),
+      webhookSecretConfigured: isPluggyWebhookSecretConfigured(),
+      webhookUrlConfigured: Boolean(getConfiguredWebhookPublicUrl()),
+      firestoreAdminConfigured: isFirebaseAdminConfigured(),
     },
   });
 });
@@ -126,9 +149,11 @@ app.post('/api/pluggy/connect-token', async (req: Request, res: Response) => {
       typeof body?.clientUserId === 'string'
         ? body.clientUserId.trim()
         : undefined;
+    const webhookUrl = getConfiguredWebhookPublicUrl();
     const tokenPayload = await createPluggyConnectToken({
       itemId,
       clientUserId,
+      webhookUrl,
     });
     res.json(tokenPayload);
   } catch (err: unknown) {
@@ -163,8 +188,108 @@ app.post('/api/pluggy/sync', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * Receptor oficial de Webhooks do Pluggy (https://dashboard.pluggy.ai).
+ * Responde 200 OK em milissegundos (exigência do Pluggy <10s) e propaga o aviso
+ * em segundo plano para o Firestore (`users/{uid}/sync/bankEvents`) e clientes SSE.
+ */
+app.post('/api/pluggy/webhook', (req: Request, res: Response) => {
+  if (!verifyPluggyWebhookSecret(req)) {
+    res.status(401).json({ error: 'Assinatura/segredo do webhook inválido.' });
+    return;
+  }
+
+  const parsed = parsePluggyWebhookPayload(req.body);
+  if (!parsed) {
+    res.status(200).json({ received: true, ignored: true });
+    return;
+  }
+
+  // Responde imediatamente ao Pluggy antes de qualquer chamada de banco/Firestore
+  res.status(200).json({
+    received: true,
+    event: parsed.event,
+    itemId: parsed.itemId,
+  });
+
+  if (isRelevantPluggyWebhookEvent(parsed.event)) {
+    setImmediate(() => {
+      void processPluggyWebhookEventAsync(parsed).catch((err: unknown) => {
+        console.error(
+          '[Pluggy Webhook] Falha ao processar evento em segundo plano:',
+          err instanceof Error ? err.message : String(err),
+        );
+      });
+    });
+  }
+});
+
+/**
+ * Vincula os itemIds já conectados pelo usuário autenticado ao seu UID no Firestore
+ * para que webhooks 24h cheguem mesmo em bancos conectados antes da ativação do webhook.
+ */
+app.post('/api/pluggy/register-items', async (req: Request, res: Response) => {
+  if (!isFirebaseAdminConfigured()) {
+    res.status(200).json({ linked: 0, firestoreAdminConfigured: false });
+    return;
+  }
+
+  const authHeader = req.header('authorization') ?? '';
+  const idToken = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  if (!idToken) {
+    res.status(401).json({ error: 'Token de autenticação ausente.' });
+    return;
+  }
+
+  const decoded = await verifyUserIdToken(idToken);
+  if (!decoded) {
+    res.status(401).json({ error: 'Token de autenticação inválido ou expirado.' });
+    return;
+  }
+
+  const body = req.body as { itemIds?: unknown };
+  const itemIds = Array.isArray(body?.itemIds)
+    ? body.itemIds.filter((v): v is string => typeof v === 'string')
+    : [];
+
+  try {
+    const linked = await linkPluggyItemsToUser(decoded.uid, itemIds);
+    res.status(200).json({ linked, firestoreAdminConfigured: true });
+  } catch (err: unknown) {
+    res.status(500).json({
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Erro ao vincular conexões Open Finance.',
+    });
+  }
+});
+
+/**
+ * Canal leve em tempo real (Server-Sent Events) para avisar o app aberto
+ * imediatamente quando um webhook do Pluggy chegar.
+ */
+app.get('/api/pluggy/events/stream', (req: Request, res: Response) => {
+  const raw = typeof req.query?.itemIds === 'string' ? req.query.itemIds : '';
+  const itemIds = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 50);
+
+  if (itemIds.length === 0) {
+    res.status(400).json({ error: 'Informe ao menos um itemId em ?itemIds=...' });
+    return;
+  }
+
+  attachSseBankEventsStream(req, res, itemIds);
+});
+
 app.listen(PORT, () => {
   const aiCfg = readAiConfigFromEnv();
+  const fbAdminReady = ensureFirebaseAdminInitialized();
   console.log(`[My Money Backend] Online em http://localhost:${PORT}`);
   console.log(
     `[IA] Provedor: ${aiCfg.provider} (${aiCfg.model}) | Chave configurada: ${
@@ -178,6 +303,8 @@ app.listen(PORT, () => {
         : isPluggySandboxEnabled()
           ? 'Pluggy Sandbox (Demo)'
           : 'Desativado'
+    } | Webhook segredo: ${isPluggyWebhookSecretConfigured() ? 'SIM' : 'NÃO'} | Firestore Admin 24h: ${
+      fbAdminReady ? 'ATIVO' : 'AGUARDANDO CHAVE'
     }`,
   );
 });

@@ -9,9 +9,11 @@ import {
 } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
+import { doc, onSnapshot } from 'firebase/firestore';
 import { getBackendBaseUrl } from '../core/aiProviders';
 import {
   readOpenFinanceConnections,
+  registerPluggyItemsForWebhooks,
   syncPluggyItemIntoDatabase,
 } from '../core/openFinanceSync';
 import {
@@ -25,7 +27,7 @@ import {
   pushLocalStateToFirestore,
   type SyncTrackerState,
 } from '../services/cloudSync';
-import { getFirebaseDb } from '../services/firebase';
+import { getFirebaseAuth, getFirebaseDb } from '../services/firebase';
 import { useAuth } from './AuthContext';
 import { useDatabase } from './DatabaseContext';
 
@@ -90,6 +92,70 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
   const isInitializedRef = useRef(false);
   const pushTimerRef = useRef<number | null>(null);
   const bankRefreshInFlightRef = useRef(false);
+  const webhookItemSyncInFlightRef = useRef<Set<string>>(new Set());
+  const lastWebhookHandledByItemRef = useRef<Map<string, string>>(new Map());
+  const lastRegisteredItemsKeyRef = useRef<string>('');
+  const [connectedItemIdsKey, setConnectedItemIdsKey] = useState('');
+
+  const syncWebhookTriggeredItem = useCallback(
+    async (itemId: string, receivedAt: string) => {
+      if (!isReady || !itemId.trim()) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (webhookItemSyncInFlightRef.current.has(itemId)) return;
+
+      const lastHandled = lastWebhookHandledByItemRef.current.get(itemId);
+      if (lastHandled && receivedAt <= lastHandled) return;
+
+      const conns = await readOpenFinanceConnections(db);
+      const conn = conns.find((c) => c.itemId === itemId);
+      if (!conn) return;
+
+      if (conn.lastSyncedAt && receivedAt <= conn.lastSyncedAt) {
+        lastWebhookHandledByItemRef.current.set(itemId, receivedAt);
+        return;
+      }
+
+      webhookItemSyncInFlightRef.current.add(itemId);
+      try {
+        await syncPluggyItemIntoDatabase(db, conn.itemId, {
+          institutionHint: conn.institutionName,
+          // Webhook indica que o Pluggy JÁ buscou dados novos no banco: puxamos sem queimar cota BACEN
+          forceRefresh: false,
+        });
+        lastWebhookHandledByItemRef.current.set(itemId, receivedAt);
+        notifyDataChanged();
+      } catch {
+        // Silencioso: próximo evento ou auto-refresh tenta novamente
+      } finally {
+        webhookItemSyncInFlightRef.current.delete(itemId);
+      }
+    },
+    [db, isReady, notifyDataChanged],
+  );
+
+  const registerConnectedItemsForWebhooks = useCallback(async () => {
+    if (!isReady || !isAuthenticated || !profile?.uid) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+    const conns = await readOpenFinanceConnections(db);
+    const ids = Array.from(new Set(conns.map((c) => c.itemId).filter(Boolean))).sort();
+    const nextKey = ids.join(',');
+    setConnectedItemIdsKey((prev) => (prev === nextKey ? prev : nextKey));
+
+    if (ids.length === 0 || nextKey === lastRegisteredItemsKeyRef.current) return;
+
+    try {
+      const auth = getFirebaseAuth();
+      const idToken = await auth?.currentUser?.getIdToken();
+      if (!idToken) return;
+      const ok = await registerPluggyItemsForWebhooks(idToken, ids);
+      if (ok) {
+        lastRegisteredItemsKeyRef.current = nextKey;
+      }
+    } catch {
+      // Silencioso: tenta novamente na próxima atualização
+    }
+  }, [db, isAuthenticated, isReady, profile?.uid]);
 
   /**
    * Atualização automática do Open Finance: roda ao abrir o app, ao voltar para ele
@@ -286,7 +352,8 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
         unsubscribe = unsub;
         isInitializedRef.current = true;
 
-        // Após restaurar os dados da nuvem (inclui as conexões bancárias), atualiza o banco
+        // Após restaurar os dados da nuvem (inclui as conexões bancárias), registra webhooks e atualiza
+        void registerConnectedItemsForWebhooks();
         void runBankAutoRefreshRef.current();
       })
       .catch((err: unknown) => {
@@ -323,6 +390,127 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
     notifyRemoteDataApplied,
     profile?.uid,
   ]);
+
+  // Mantém os itemIds do usuário vinculados no servidor para receber webhooks 24h
+  useEffect(() => {
+    if (!isReady || !isAuthenticated || !profile?.uid) return;
+    void registerConnectedItemsForWebhooks();
+  }, [
+    isAuthenticated,
+    isReady,
+    localRevision,
+    profile?.uid,
+    registerConnectedItemsForWebhooks,
+  ]);
+
+  // Escuta 24h em tempo real via Firestore (`users/{uid}/sync/bankEvents`) gravado pelo Webhook do Pluggy
+  useEffect(() => {
+    if (
+      !isReady ||
+      !isAuthenticated ||
+      !profile?.uid ||
+      !isFirebaseConfigured ||
+      needsProfileCompletion
+    ) {
+      return;
+    }
+
+    const firestore = getFirebaseDb();
+    if (!firestore) return;
+
+    const bankEventsRef = doc(firestore, 'users', profile.uid, 'sync', 'bankEvents');
+    const unsub = onSnapshot(
+      bankEventsRef,
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() as {
+          items?: Record<
+            string,
+            { itemId?: string; event?: string; receivedAt?: string }
+          >;
+        };
+        const itemsMap = data?.items;
+        if (!itemsMap || typeof itemsMap !== 'object') return;
+
+        for (const entry of Object.values(itemsMap)) {
+          if (
+            typeof entry?.itemId === 'string' &&
+            typeof entry?.receivedAt === 'string' &&
+            entry.event !== 'item/error'
+          ) {
+            void syncWebhookTriggeredItem(entry.itemId, entry.receivedAt);
+          }
+        }
+      },
+      () => {
+        // Silencioso se o documento ainda não existir ou regras estiverem propagando
+      },
+    );
+
+    return () => {
+      unsub();
+    };
+  }, [
+    isAuthenticated,
+    isFirebaseConfigured,
+    isReady,
+    needsProfileCompletion,
+    profile?.uid,
+    syncWebhookTriggeredItem,
+  ]);
+
+  // Canal SSE direto ao backend (garante atualização instantânea enquanto o app está aberto)
+  useEffect(() => {
+    if (!isReady || !isAuthenticated || !connectedItemIdsKey) return;
+    if (typeof EventSource === 'undefined') return;
+    const baseUrl = getBackendBaseUrl();
+    if (!baseUrl) return;
+
+    const streamUrl = `${baseUrl}/api/pluggy/events/stream?itemIds=${encodeURIComponent(
+      connectedItemIdsKey,
+    )}`;
+    const source = new EventSource(streamUrl);
+
+    const handleEventPayload = (itemId?: string, receivedAt?: string, evtName?: string) => {
+      if (!itemId || !receivedAt || evtName === 'item/error') return;
+      void syncWebhookTriggeredItem(itemId, receivedAt);
+    };
+
+    source.addEventListener('bank_update', (e: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(String(e.data)) as {
+          itemId?: string;
+          receivedAt?: string;
+          event?: string;
+        };
+        handleEventPayload(parsed.itemId, parsed.receivedAt, parsed.event);
+      } catch {
+        // Ignora evento malformado
+      }
+    });
+
+    source.addEventListener('ready', (e: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(String(e.data)) as {
+          events?: Record<
+            string,
+            { itemId?: string; receivedAt?: string; event?: string }
+          >;
+        };
+        if (parsed.events && typeof parsed.events === 'object') {
+          for (const ev of Object.values(parsed.events)) {
+            handleEventPayload(ev.itemId, ev.receivedAt, ev.event);
+          }
+        }
+      } catch {
+        // Ignora snapshot inicial malformado
+      }
+    });
+
+    return () => {
+      source.close();
+    };
+  }, [connectedItemIdsKey, isAuthenticated, isReady, syncWebhookTriggeredItem]);
 
   // Empurra alterações locais para a nuvem com debounce de 700ms
   useEffect(() => {

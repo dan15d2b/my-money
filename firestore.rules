@@ -20,26 +20,30 @@ rules_version = '2';
 //      - deviceId: string | null (optional, <= 128 chars)
 //
 // 2. Collection: users/{userId}/sync
-//    Document ID: {docId} (MUST be 'core')
-//    Fields:
-//      - accounts: map | list | null (optional, <= 200 entries)
-//      - creditCards: map | list | null (optional, <= 100 entries)
-//      - categories: map | list | null (optional, <= 300 entries)
-//      - goals: map | list | null (optional, <= 200 entries)
-//      - openFinanceConnections: map | list | null (optional, <= 100 entries)
-//      - recurringRules: map | list | null (optional, <= 200 entries — monthly recurring bills & income schedules)
-//      - merchantRules: map | list | null (optional, <= 300 entries — learned merchant-to-category rules keyed by rule ID)
-//      - deletedAccountIds: map | list | null (optional, <= 500 entries)
-//      - deletedCardIds: map | list | null (optional, <= 500 entries)
-//      - deletedCategoryIds: map | list | null (optional, <= 1000 entries)
-//      - deletedGoalIds: map | list | null (optional, <= 500 entries)
-//      - deletedRecurringRuleIds: map | list | null (optional, <= 500 entries — tombstones for deleted recurring rules)
-//      - deletedMerchantRuleIds: map | list | null (optional, <= 500 entries — tombstones for deleted merchant rules)
-//      - cardBankLimits: map | null (optional, <= 100 entries — bank-reported card limits keyed by cardId)
-//      - profile: map | null (optional, <= 30 entries; if uid present, must equal userId)
-//      - updatedAt: timestamp | int | float | string (required, >= 0 if numeric, 1..64 chars if string)
-//      - updatedByDevice: string | null (optional, <= 128 chars)
-//      - schemaVersion: int (optional, 1..1000)
+//    Allowed Document IDs:
+//      a) Document ID: 'core' (read/write by owner, strictly validated)
+//         Fields:
+//           - accounts: map | list | null (optional, <= 200 entries)
+//           - creditCards: map | list | null (optional, <= 100 entries)
+//           - categories: map | list | null (optional, <= 300 entries)
+//           - goals: map | list | null (optional, <= 200 entries)
+//           - openFinanceConnections: map | list | null (optional, <= 100 entries)
+//           - recurringRules: map | list | null (optional, <= 200 entries — monthly recurring bills & income schedules)
+//           - merchantRules: map | list | null (optional, <= 300 entries — learned merchant-to-category rules keyed by rule ID)
+//           - deletedAccountIds: map | list | null (optional, <= 500 entries)
+//           - deletedCardIds: map | list | null (optional, <= 500 entries)
+//           - deletedCategoryIds: map | list | null (optional, <= 1000 entries)
+//           - deletedGoalIds: map | list | null (optional, <= 500 entries)
+//           - deletedRecurringRuleIds: map | list | null (optional, <= 500 entries — tombstones for deleted recurring rules)
+//           - deletedMerchantRuleIds: map | list | null (optional, <= 500 entries — tombstones for deleted merchant rules)
+//           - cardBankLimits: map | null (optional, <= 100 entries — bank-reported card limits keyed by cardId)
+//           - profile: map | null (optional, <= 30 entries; if uid present, must equal userId)
+//           - updatedAt: timestamp | int | float | string (required, >= 0 if numeric, 1..64 chars if string)
+//           - updatedByDevice: string | null (optional, <= 128 chars)
+//           - schemaVersion: int (optional, 1..1000)
+//      b) Document ID: 'bankEvents' (READ-ONLY for owner; all client writes denied)
+//         Written exclusively by the backend Firebase Admin SDK when Pluggy
+//         webhooks arrive, providing a real-time sync signal to the owner's client.
 //
 // 3. Collection: users/{userId}/txMonths
 //    Document ID: {yearMonth} (MUST match ^[0-9]{4}-(0[1-9]|1[0-2])$)
@@ -50,6 +54,10 @@ rules_version = '2';
 //      - updatedAt: timestamp | int | float | string (required, >= 0 if numeric, 1..64 chars if string)
 //      - updatedByDevice: string | null (optional, <= 128 chars)
 //      - schemaVersion: int (optional, 1..1000)
+//
+// 4. Server-Only Collections (Denied to ALL clients via default deny-all rule)
+//    - pluggyItemLinks/{itemId}: maps Pluggy item IDs to Firebase user UIDs;
+//      read and written exclusively by the backend Firebase Admin SDK.
 //
 // ===============================================================
 
@@ -275,9 +283,11 @@ service cloud.firestore {
       allow update: if isOwner(userId) && uidNotModified() && isValidUserDoc(request.resource.data);
       allow delete: if isOwner(userId);
 
-      // 2. Synced Core Financial State (strictly docId == 'core')
+      // 2. Synced Core Financial State (docId == 'core', read/write by owner)
+      //    and Server-Written Pluggy Webhook Signal (docId == 'bankEvents', read-only by owner;
+      //    written exclusively by backend Firebase Admin SDK)
       match /sync/{docId} {
-        allow read: if isOwner(userId) && docId == 'core';
+        allow read: if isOwner(userId) && docId in ['core', 'bankEvents'];
         allow create: if isOwner(userId) && docId == 'core' && isValidSyncCoreDoc(request.resource.data, userId);
         allow update: if isOwner(userId) && docId == 'core' && isValidSyncCoreDoc(request.resource.data, userId);
         allow delete: if isOwner(userId) && docId == 'core';
